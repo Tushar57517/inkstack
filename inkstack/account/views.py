@@ -14,6 +14,7 @@ from inkstack.cache import (
     get_or_set_cached_response,
     invalidate_profile_cache,
 )
+from inkstack.db_routing import PRIMARY_DB, execute_with_replica_fallback
 from inkstack.pagination import StandardResultsSetPagination
 from social.models import Follow
 
@@ -49,7 +50,11 @@ class OwnProfileAPIView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get_profile(self, user):
-        profile, _ = UserProfile.objects.select_related("user").get_or_create(user=user)
+        profile, _ = (
+            UserProfile.objects.using(PRIMARY_DB)
+            .select_related("user")
+            .get_or_create(user=user)
+        )
         return profile
 
     def get(self, request):
@@ -75,31 +80,43 @@ class PublicProfileAPIView(APIView):
         cache_key = build_public_profile_key(username)
 
         def produce_response() -> dict:
-            followers_subquery = (
-                Follow.objects.filter(following_id=OuterRef("user_id"))
-                .values("following_id")
-                .annotate(total=Count("id"))
-                .values("total")[:1]
-            )
-            following_subquery = (
-                Follow.objects.filter(follower_id=OuterRef("user_id"))
-                .values("follower_id")
-                .annotate(total=Count("id"))
-                .values("total")[:1]
-            )
+            def fetch_public_profile(db: str) -> dict:
+                followers_subquery = (
+                    Follow.objects.using(db)
+                    .filter(following_id=OuterRef("user_id"))
+                    .values("following_id")
+                    .annotate(total=Count("id"))
+                    .values("total")[:1]
+                )
+                following_subquery = (
+                    Follow.objects.using(db)
+                    .filter(follower_id=OuterRef("user_id"))
+                    .values("follower_id")
+                    .annotate(total=Count("id"))
+                    .values("total")[:1]
+                )
 
-            queryset = UserProfile.objects.select_related("user").annotate(
-                followers_count=Coalesce(
-                    Subquery(followers_subquery, output_field=IntegerField()),
-                    Value(0),
-                ),
-                following_count=Coalesce(
-                    Subquery(following_subquery, output_field=IntegerField()),
-                    Value(0),
-                ),
+                queryset = (
+                    UserProfile.objects.using(db)
+                    .select_related("user")
+                    .annotate(
+                        followers_count=Coalesce(
+                            Subquery(followers_subquery, output_field=IntegerField()),
+                            Value(0),
+                        ),
+                        following_count=Coalesce(
+                            Subquery(following_subquery, output_field=IntegerField()),
+                            Value(0),
+                        ),
+                    )
+                )
+                profile = get_object_or_404(queryset, user__username=username)
+                return PublicProfileSerializer(profile).data
+
+            return execute_with_replica_fallback(
+                fetch_public_profile,
+                operation="public_profile",
             )
-            profile = get_object_or_404(queryset, user__username=username)
-            return PublicProfileSerializer(profile).data
 
         payload = get_or_set_cached_response(
             cache_key=cache_key,
@@ -113,31 +130,53 @@ class UserFollowersListAPIView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request, username: str):
-        target_user = get_object_or_404(User.objects.only("id", "username"), username=username)
-        followers = (
-            User.objects.filter(following_relations__following=target_user)
-            .select_related("profile")
-            .only("id", "username", "profile__bio", "profile__profile_image")
-            .order_by("-following_relations__created_at", "-id")
+        def fetch_followers(db: str):
+            target_user = get_object_or_404(
+                User.objects.using(db).only("id", "username"),
+                username=username,
+            )
+            followers = (
+                User.objects.using(db)
+                .filter(following_relations__following=target_user)
+                .select_related("profile")
+                .only("id", "username", "profile__bio", "profile__profile_image")
+                .order_by("-following_relations__created_at", "-id")
+            )
+            paginator = StandardResultsSetPagination()
+            page = paginator.paginate_queryset(followers, request, view=self)
+            serializer = UserSummarySerializer(page, many=True)
+            return paginator.get_paginated_response(serializer.data).data
+
+        payload = execute_with_replica_fallback(
+            fetch_followers,
+            operation="public_user_followers",
         )
-        paginator = StandardResultsSetPagination()
-        page = paginator.paginate_queryset(followers, request, view=self)
-        serializer = UserSummarySerializer(page, many=True)
-        return paginator.get_paginated_response(serializer.data)
+        return Response(payload, status=status.HTTP_200_OK)
 
 
 class UserFollowingListAPIView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request, username: str):
-        target_user = get_object_or_404(User.objects.only("id", "username"), username=username)
-        following = (
-            User.objects.filter(follower_relations__follower=target_user)
-            .select_related("profile")
-            .only("id", "username", "profile__bio", "profile__profile_image")
-            .order_by("-follower_relations__created_at", "-id")
+        def fetch_following(db: str):
+            target_user = get_object_or_404(
+                User.objects.using(db).only("id", "username"),
+                username=username,
+            )
+            following = (
+                User.objects.using(db)
+                .filter(follower_relations__follower=target_user)
+                .select_related("profile")
+                .only("id", "username", "profile__bio", "profile__profile_image")
+                .order_by("-follower_relations__created_at", "-id")
+            )
+            paginator = StandardResultsSetPagination()
+            page = paginator.paginate_queryset(following, request, view=self)
+            serializer = UserSummarySerializer(page, many=True)
+            return paginator.get_paginated_response(serializer.data).data
+
+        payload = execute_with_replica_fallback(
+            fetch_following,
+            operation="public_user_following",
         )
-        paginator = StandardResultsSetPagination()
-        page = paginator.paginate_queryset(following, request, view=self)
-        serializer = UserSummarySerializer(page, many=True)
-        return paginator.get_paginated_response(serializer.data)
+        return Response(payload, status=status.HTTP_200_OK)

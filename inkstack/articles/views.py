@@ -1,6 +1,6 @@
 from django.contrib.auth import get_user_model
 from django.db import transaction
-from django.db.models import Count, Exists, IntegerField, OuterRef, Q, Subquery, Sum, Value
+from django.db.models import Count, Exists, IntegerField, OuterRef, Prefetch, Q, Subquery, Sum, Value
 from django.db.models.functions import Coalesce
 from django.http import Http404
 from django.shortcuts import get_object_or_404
@@ -9,6 +9,13 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from articles.services.feed_service import (
+    fetch_merged_following_page,
+    invalidate_follower_following_feeds_batched,
+    publish_article_with_outbox,
+    record_article_deleted_outbox,
+    unpublish_article_with_outbox,
+)
 from comments.models import Comment
 from inkstack.cache import (
     CacheTTL,
@@ -22,6 +29,7 @@ from inkstack.cache import (
     get_or_set_cached_response,
     invalidate_article_caches,
 )
+from inkstack.db_routing import PRIMARY_DB, execute_with_replica_fallback
 from inkstack.pagination import ArticleCursorPagination, StandardResultsSetPagination
 from social.models import Clap, Follow
 
@@ -34,36 +42,34 @@ from .serializers import (
     TagSerializer,
 )
 
-from articles.services.feed_service import (
-    fetch_merged_following_page,
-    invalidate_follower_following_feeds_batched,
-    publish_article_with_outbox,
-    record_article_deleted_outbox,
-    unpublish_article_with_outbox,
-)
-from social.models import Follow
-
 User = get_user_model()
 
 
-def get_annotated_articles_queryset(*, include_content: bool = False):
+def get_annotated_articles_queryset(
+    *, include_content: bool = False, using: str = PRIMARY_DB
+):
     clap_sum_subquery = (
-        Clap.objects.filter(article_id=OuterRef("pk"))
+        Clap.objects.using(using)
+        .filter(article_id=OuterRef("pk"))
         .values("article_id")
         .annotate(total=Sum("count"))
         .values("total")[:1]
     )
 
     comment_count_subquery = (
-        Comment.objects.filter(article_id=OuterRef("pk"))
+        Comment.objects.using(using)
+        .filter(article_id=OuterRef("pk"))
         .values("article_id")
         .annotate(total=Count("id"))
         .values("total")[:1]
     )
 
     queryset = (
-        Article.objects.select_related("author", "author__profile")
-        .prefetch_related("tags")
+        Article.objects.using(using)
+        .select_related("author", "author__profile")
+        .prefetch_related(
+            Prefetch("tags", queryset=Tag.objects.using(using).all())
+        )
         .annotate(
             clap_count=Coalesce(
                 Subquery(clap_sum_subquery, output_field=IntegerField()),
@@ -92,39 +98,45 @@ class ArticleListCreateAPIView(APIView):
         cache_key = build_public_articles_key(request.query_params)
 
         def produce_response() -> dict:
-            queryset = get_annotated_articles_queryset(include_content=False).filter(
-                status=Article.Status.PUBLISHED
-            )
+            def fetch_public_articles(db: str) -> dict:
+                queryset = get_annotated_articles_queryset(
+                    include_content=False, using=db
+                ).filter(status=Article.Status.PUBLISHED)
 
-            tag_param = request.query_params.get("tag")
-            if tag_param:
-                clean_tag = tag_param.strip()
-                queryset = queryset.filter(
-                    Exists(
-                        Tag.objects.filter(
-                            articles=OuterRef("pk"),
-                        ).filter(
-                            Q(slug__iexact=clean_tag) | Q(name__iexact=clean_tag)
+                tag_param = request.query_params.get("tag")
+                if tag_param:
+                    clean_tag = tag_param.strip()
+                    queryset = queryset.filter(
+                        Exists(
+                            Tag.objects.using(db)
+                            .filter(articles=OuterRef("pk"))
+                            .filter(
+                                Q(slug__iexact=clean_tag) | Q(name__iexact=clean_tag)
+                            )
                         )
                     )
-                )
 
-            search_param = request.query_params.get("search")
-            if search_param:
-                query = search_param.strip()
-                queryset = queryset.filter(
-                    Q(title__icontains=query)
-                    | Q(subtitle__icontains=query)
-                    | Q(excerpt__icontains=query)
-                    | Q(content__icontains=query)
-                )
+                search_param = request.query_params.get("search")
+                if search_param:
+                    query = search_param.strip()
+                    queryset = queryset.filter(
+                        Q(title__icontains=query)
+                        | Q(subtitle__icontains=query)
+                        | Q(excerpt__icontains=query)
+                        | Q(content__icontains=query)
+                    )
 
-            queryset = queryset.order_by("-published_at", "-id")
+                queryset = queryset.order_by("-published_at", "-id")
 
-            paginator = ArticleCursorPagination()
-            page = paginator.paginate_queryset(queryset, request, view=self)
-            serializer = ArticleListSerializer(page, many=True)
-            return paginator.get_paginated_response(serializer.data).data
+                paginator = ArticleCursorPagination()
+                page = paginator.paginate_queryset(queryset, request, view=self)
+                serializer = ArticleListSerializer(page, many=True)
+                return paginator.get_paginated_response(serializer.data).data
+
+            return execute_with_replica_fallback(
+                fetch_public_articles,
+                operation="public_article_list",
+            )
 
         payload = get_or_set_cached_response(
             cache_key=cache_key,
@@ -139,9 +151,9 @@ class ArticleListCreateAPIView(APIView):
         serializer.is_valid(raise_exception=True)
         # New articles are always Draft; do not invalidate public collection caches.
         article = serializer.save(author=request.user, status=Article.Status.DRAFT)
-        annotated_article = get_annotated_articles_queryset(include_content=True).get(
-            pk=article.pk
-        )
+        annotated_article = get_annotated_articles_queryset(
+            include_content=True, using=PRIMARY_DB
+        ).get(pk=article.pk)
         return Response(
             ArticleDetailSerializer(annotated_article).data,
             status=status.HTTP_201_CREATED,
@@ -155,31 +167,43 @@ class ArticleDetailAPIView(APIView):
         return [AllowAny()]
 
     def _get_article_for_read(self, request, slug: str) -> Article:
-        queryset = get_annotated_articles_queryset(include_content=True)
-        if request.user.is_authenticated:
-            article = queryset.filter(
-                Q(slug=slug) & (Q(status=Article.Status.PUBLISHED) | Q(author=request.user))
-            ).first()
-        else:
-            article = queryset.filter(
-                slug=slug,
-                status=Article.Status.PUBLISHED,
-            ).first()
+        def fetch_published(db: str):
+            return (
+                get_annotated_articles_queryset(include_content=True, using=db)
+                .filter(slug=slug, status=Article.Status.PUBLISHED)
+                .first()
+            )
 
-        if article is None:
-            raise Http404("Article not found.")
-        return article
+        article = execute_with_replica_fallback(
+            fetch_published,
+            operation="public_article_detail",
+        )
+        if article is not None:
+            return article
+
+        # Fallback to primary for authenticated users (own drafts or very recent writes)
+        if request.user.is_authenticated:
+            article = (
+                get_annotated_articles_queryset(include_content=True, using=PRIMARY_DB)
+                .filter(
+                    Q(slug=slug)
+                    & (Q(status=Article.Status.PUBLISHED) | Q(author=request.user))
+                )
+                .first()
+            )
+            if article is not None:
+                return article
+
+        raise Http404("Article not found.")
 
     def get(self, request, slug: str):
-        # Fast path for unauthenticated requests or published articles via cache-aside.
-        # Note: Drafts are NEVER stored in cache; if cache misses, _get_article_for_read
+        # Drafts are NEVER stored in cache; if cache misses, _get_article_for_read
         # enforces author visibility and bypasses caching when status == DRAFT.
         cache_key = build_article_detail_key(slug)
 
         def produce_published_detail() -> dict:
             article = self._get_article_for_read(request, slug)
             if article.status != Article.Status.PUBLISHED:
-                # Signal caller not to cache private draft payloads
                 raise _PrivateDraftBypass(ArticleDetailSerializer(article).data)
             return ArticleDetailSerializer(article).data
 
@@ -196,7 +220,9 @@ class ArticleDetailAPIView(APIView):
 
     def patch(self, request, slug: str):
         article = get_object_or_404(
-            Article.objects.select_related("author", "author__profile").prefetch_related("tags"),
+            Article.objects.using(PRIMARY_DB)
+            .select_related("author", "author__profile")
+            .prefetch_related("tags"),
             slug=slug,
         )
         self.check_object_permissions(request, article)
@@ -228,18 +254,28 @@ class ArticleDetailAPIView(APIView):
                     follower_ids=None,
                     invalidate_collections=is_published,
                 )
-                if is_published and Follow.objects.filter(following_id=author_id).count() <= 200:
+                if (
+                    is_published
+                    and Follow.objects.using(PRIMARY_DB)
+                    .filter(following_id=author_id)
+                    .count()
+                    <= 200
+                ):
                     invalidate_follower_following_feeds_batched(author_id)
 
             transaction.on_commit(on_patch_commit)
 
-        hydrated = get_annotated_articles_queryset(include_content=True).get(pk=article.pk)
+        hydrated = get_annotated_articles_queryset(
+            include_content=True, using=PRIMARY_DB
+        ).get(pk=article.pk)
         return Response(ArticleDetailSerializer(hydrated).data, status=status.HTTP_200_OK)
 
     def delete(self, request, slug: str):
         with transaction.atomic():
             article = get_object_or_404(
-                Article.objects.select_related("author").prefetch_related("tags"),
+                Article.objects.using(PRIMARY_DB)
+                .select_related("author")
+                .prefetch_related("tags"),
                 slug=slug,
             )
             self.check_object_permissions(request, article)
@@ -266,7 +302,13 @@ class ArticleDetailAPIView(APIView):
                     follower_ids=None,
                     invalidate_collections=was_published,
                 )
-                if was_published and Follow.objects.filter(following_id=author_id).count() <= 200:
+                if (
+                    was_published
+                    and Follow.objects.using(PRIMARY_DB)
+                    .filter(following_id=author_id)
+                    .count()
+                    <= 200
+                ):
                     invalidate_follower_following_feeds_batched(author_id)
 
             transaction.on_commit(on_delete_commit)
@@ -286,7 +328,9 @@ class ArticlePublishAPIView(APIView):
 
     def post(self, request, slug: str):
         article = get_object_or_404(
-            Article.objects.select_related("author", "author__profile").prefetch_related("tags"),
+            Article.objects.using(PRIMARY_DB)
+            .select_related("author", "author__profile")
+            .prefetch_related("tags"),
             slug=slug,
         )
         self.check_object_permissions(request, article)
@@ -306,14 +350,19 @@ class ArticlePublishAPIView(APIView):
                     follower_ids=None,
                     invalidate_collections=True,
                 )
-                if Follow.objects.filter(following_id=author_id).count() <= 200:
+                if (
+                    Follow.objects.using(PRIMARY_DB)
+                    .filter(following_id=author_id)
+                    .count()
+                    <= 200
+                ):
                     invalidate_follower_following_feeds_batched(author_id)
 
             transaction.on_commit(on_publish_commit)
 
-        hydrated = get_annotated_articles_queryset(include_content=True).get(
-            pk=published_article.pk
-        )
+        hydrated = get_annotated_articles_queryset(
+            include_content=True, using=PRIMARY_DB
+        ).get(pk=published_article.pk)
         return Response(ArticleDetailSerializer(hydrated).data, status=status.HTTP_200_OK)
 
 
@@ -322,7 +371,9 @@ class ArticleUnpublishAPIView(APIView):
 
     def post(self, request, slug: str):
         article = get_object_or_404(
-            Article.objects.select_related("author", "author__profile").prefetch_related("tags"),
+            Article.objects.using(PRIMARY_DB)
+            .select_related("author", "author__profile")
+            .prefetch_related("tags"),
             slug=slug,
         )
         self.check_object_permissions(request, article)
@@ -342,14 +393,19 @@ class ArticleUnpublishAPIView(APIView):
                     follower_ids=None,
                     invalidate_collections=True,
                 )
-                if Follow.objects.filter(following_id=author_id).count() <= 200:
+                if (
+                    Follow.objects.using(PRIMARY_DB)
+                    .filter(following_id=author_id)
+                    .count()
+                    <= 200
+                ):
                     invalidate_follower_following_feeds_batched(author_id)
 
             transaction.on_commit(on_unpublish_commit)
 
-        hydrated = get_annotated_articles_queryset(include_content=True).get(
-            pk=unpublished_article.pk
-        )
+        hydrated = get_annotated_articles_queryset(
+            include_content=True, using=PRIMARY_DB
+        ).get(pk=unpublished_article.pk)
         return Response(ArticleDetailSerializer(hydrated).data, status=status.HTTP_200_OK)
 
 
@@ -357,8 +413,9 @@ class OwnArticlesListAPIView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
+        # Owner's own articles (including drafts & recent edits) stay strictly on primary
         queryset = (
-            get_annotated_articles_queryset(include_content=False)
+            get_annotated_articles_queryset(include_content=False, using=PRIMARY_DB)
             .filter(author=request.user)
             .order_by("-updated_at", "-id")
         )
@@ -375,16 +432,25 @@ class PublicUserArticlesListAPIView(APIView):
         cache_key = build_author_articles_key(username, request.query_params)
 
         def produce_response() -> dict:
-            author = get_object_or_404(User.objects.only("id", "username"), username=username)
-            queryset = (
-                get_annotated_articles_queryset(include_content=False)
-                .filter(author=author, status=Article.Status.PUBLISHED)
-                .order_by("-published_at", "-id")
+            def fetch_author_articles(db: str) -> dict:
+                author = get_object_or_404(
+                    User.objects.using(db).only("id", "username"),
+                    username=username,
+                )
+                queryset = (
+                    get_annotated_articles_queryset(include_content=False, using=db)
+                    .filter(author=author, status=Article.Status.PUBLISHED)
+                    .order_by("-published_at", "-id")
+                )
+                paginator = StandardResultsSetPagination()
+                page = paginator.paginate_queryset(queryset, request, view=self)
+                serializer = ArticleListSerializer(page, many=True)
+                return paginator.get_paginated_response(serializer.data).data
+
+            return execute_with_replica_fallback(
+                fetch_author_articles,
+                operation="public_author_articles",
             )
-            paginator = StandardResultsSetPagination()
-            page = paginator.paginate_queryset(queryset, request, view=self)
-            serializer = ArticleListSerializer(page, many=True)
-            return paginator.get_paginated_response(serializer.data).data
 
         payload = get_or_set_cached_response(
             cache_key=cache_key,
@@ -401,19 +467,26 @@ class TagListAPIView(APIView):
         cache_key = build_tag_list_key(request.query_params)
 
         def produce_response() -> dict:
-            published_tag_articles = Article.objects.filter(
-                tags=OuterRef("pk"),
-                status=Article.Status.PUBLISHED,
+            def fetch_tags(db: str) -> dict:
+                published_tag_articles = Article.objects.using(db).filter(
+                    tags=OuterRef("pk"),
+                    status=Article.Status.PUBLISHED,
+                )
+                tags = (
+                    Tag.objects.using(db)
+                    .filter(Exists(published_tag_articles))
+                    .only("id", "name", "slug")
+                    .order_by("name")
+                )
+                paginator = StandardResultsSetPagination()
+                page = paginator.paginate_queryset(tags, request, view=self)
+                serializer = TagSerializer(page, many=True)
+                return paginator.get_paginated_response(serializer.data).data
+
+            return execute_with_replica_fallback(
+                fetch_tags,
+                operation="public_tag_list",
             )
-            tags = (
-                Tag.objects.filter(Exists(published_tag_articles))
-                .only("id", "name", "slug")
-                .order_by("name")
-            )
-            paginator = StandardResultsSetPagination()
-            page = paginator.paginate_queryset(tags, request, view=self)
-            serializer = TagSerializer(page, many=True)
-            return paginator.get_paginated_response(serializer.data).data
 
         payload = get_or_set_cached_response(
             cache_key=cache_key,
@@ -430,16 +503,25 @@ class TagArticlesListAPIView(APIView):
         cache_key = build_tag_articles_key(slug, request.query_params)
 
         def produce_response() -> dict:
-            tag = get_object_or_404(Tag.objects.only("id", "slug"), slug=slug)
-            queryset = (
-                get_annotated_articles_queryset(include_content=False)
-                .filter(tags=tag, status=Article.Status.PUBLISHED)
-                .order_by("-published_at", "-id")
+            def fetch_tag_articles(db: str) -> dict:
+                tag = get_object_or_404(
+                    Tag.objects.using(db).only("id", "slug"),
+                    slug=slug,
+                )
+                queryset = (
+                    get_annotated_articles_queryset(include_content=False, using=db)
+                    .filter(tags=tag, status=Article.Status.PUBLISHED)
+                    .order_by("-published_at", "-id")
+                )
+                paginator = StandardResultsSetPagination()
+                page = paginator.paginate_queryset(queryset, request, view=self)
+                serializer = ArticleListSerializer(page, many=True)
+                return paginator.get_paginated_response(serializer.data).data
+
+            return execute_with_replica_fallback(
+                fetch_tag_articles,
+                operation="public_tag_articles",
             )
-            paginator = StandardResultsSetPagination()
-            page = paginator.paginate_queryset(queryset, request, view=self)
-            serializer = ArticleListSerializer(page, many=True)
-            return paginator.get_paginated_response(serializer.data).data
 
         payload = get_or_set_cached_response(
             cache_key=cache_key,
@@ -456,15 +538,21 @@ class GlobalFeedAPIView(APIView):
         cache_key = build_global_feed_key(request.query_params)
 
         def produce_response() -> dict:
-            queryset = (
-                get_annotated_articles_queryset(include_content=False)
-                .filter(status=Article.Status.PUBLISHED)
-                .order_by("-published_at", "-id")
+            def fetch_global_feed(db: str) -> dict:
+                queryset = (
+                    get_annotated_articles_queryset(include_content=False, using=db)
+                    .filter(status=Article.Status.PUBLISHED)
+                    .order_by("-published_at", "-id")
+                )
+                paginator = ArticleCursorPagination()
+                page = paginator.paginate_queryset(queryset, request, view=self)
+                serializer = ArticleListSerializer(page, many=True)
+                return paginator.get_paginated_response(serializer.data).data
+
+            return execute_with_replica_fallback(
+                fetch_global_feed,
+                operation="global_feed",
             )
-            paginator = ArticleCursorPagination()
-            page = paginator.paginate_queryset(queryset, request, view=self)
-            serializer = ArticleListSerializer(page, many=True)
-            return paginator.get_paginated_response(serializer.data).data
 
         payload = get_or_set_cached_response(
             cache_key=cache_key,
@@ -479,13 +567,16 @@ class FollowingFeedAPIView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
+        # Category C: Following feed remains strictly on primary ('default')
         cache_key = build_following_feed_key(request.user.id, request.query_params)
         request_path = request.build_absolute_uri(request.path)
 
         def produce_response() -> dict:
             page_data = fetch_merged_following_page(
                 user_id=request.user.id,
-                base_articles_queryset=get_annotated_articles_queryset(include_content=False),
+                base_articles_queryset=get_annotated_articles_queryset(
+                    include_content=False, using=PRIMARY_DB
+                ),
                 query_params=request.query_params,
                 request_path=request_path,
             )

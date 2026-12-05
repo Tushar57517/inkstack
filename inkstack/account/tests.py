@@ -1,7 +1,8 @@
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from django.urls import reverse
 from rest_framework import status
-from rest_framework.test import APITestCase
+from rest_framework.test import APITransactionTestCase
 
 from account.models import UserProfile
 from social.models import Follow
@@ -9,8 +10,11 @@ from social.models import Follow
 User = get_user_model()
 
 
-class AuthenticationAndProfileTests(APITestCase):
+class AuthenticationAndProfileTests(APITransactionTestCase):
+    databases = "__all__"
+
     def setUp(self):
+        cache.clear()
         self.register_url = reverse("user-register")
         self.token_url = reverse("token_obtain_pair")
         self.refresh_url = reverse("token_refresh")
@@ -106,7 +110,8 @@ class AuthenticationAndProfileTests(APITestCase):
         Follow.objects.create(follower=alice, following=bob)
 
         public_url = reverse("public-profile", kwargs={"username": "alice"})
-        with self.assertNumQueries(1):
+        cache.clear()
+        with self.assertNumQueries(1, using="replica"):
             res = self.client.get(public_url)
 
         self.assertEqual(res.status_code, status.HTTP_200_OK)

@@ -1,7 +1,8 @@
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from django.urls import reverse
 from rest_framework import status
-from rest_framework.test import APITestCase
+from rest_framework.test import APITransactionTestCase
 
 from account.models import UserProfile
 from articles.models import Article
@@ -10,8 +11,11 @@ from comments.models import Comment
 User = get_user_model()
 
 
-class CommentTests(APITestCase):
+class CommentTests(APITransactionTestCase):
+    databases = "__all__"
+
     def setUp(self):
+        cache.clear()
         self.alice = User.objects.create_user(
             username="alice", email="alice@example.com", password="StrongPassword123!"
         )
@@ -86,8 +90,9 @@ class CommentTests(APITestCase):
             "article-comments", kwargs={"slug": self.published_article.slug}
         )
 
+        cache.clear()
         # 1 query for article lookup, 1 query for count, 1 query for comments + author + profile
-        with self.assertNumQueries(3):
+        with self.assertNumQueries(3, using="replica"):
             res = self.client.get(f"{pub_comments_url}?page=1&page_size=2")
 
         self.assertEqual(res.status_code, status.HTTP_200_OK)

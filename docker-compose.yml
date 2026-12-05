@@ -5,46 +5,137 @@ services:
       POSTGRES_DB: inkstack
       POSTGRES_USER: inkstack
       POSTGRES_PASSWORD: inkstack_password
+    command:
+      - postgres
+      - -c
+      - max_connections=100
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=5
+      - -c
+      - max_replication_slots=5
+      - -c
+      - wal_keep_size=256MB
+      - -c
+      - hot_standby=on
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - postgres_primary_data:/var/lib/postgresql/data
+      - ./postgres/primary/init-replication.sh:/docker-entrypoint-initdb.d/init-replication.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U inkstack -d inkstack"]
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
+    networks:
+      - inkstack_net
+
+  db-replica:
+    image: postgres:16
+    environment:
+      PRIMARY_HOST: db
+      PRIMARY_PORT: "5432"
+      REPLICATOR_USER: replicator
+      REPLICATOR_PASSWORD: replicator_password
+    entrypoint: ["/bin/bash", "/usr/local/bin/replica-entrypoint.sh"]
+    volumes:
+      - postgres_replica_data:/var/lib/postgresql/data
+      - ./postgres/replica/replica-entrypoint.sh:/usr/local/bin/replica-entrypoint.sh:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U inkstack -d inkstack"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+    networks:
+      - inkstack_net
+
+  pgbouncer-primary:
+    image: edoburu/pgbouncer:v1.23.1-p3
+    volumes:
+      - ./pgbouncer/pgbouncer-primary.ini:/etc/pgbouncer/pgbouncer.ini:ro
+      - ./pgbouncer/userlist.txt:/etc/pgbouncer/userlist.txt:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 6432 -U inkstack -d inkstack"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - inkstack_net
+
+  pgbouncer-replica:
+    image: edoburu/pgbouncer:v1.23.1-p3
+    volumes:
+      - ./pgbouncer/pgbouncer-replica.ini:/etc/pgbouncer/pgbouncer.ini:ro
+      - ./pgbouncer/userlist.txt:/etc/pgbouncer/userlist.txt:ro
+    depends_on:
+      db-replica:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 6432 -U inkstack -d inkstack_replica"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - inkstack_net
 
   redis:
     image: redis:7-alpine
-    command: >
-      redis-server
-      --appendonly yes
-      --appendfsync everysec
-      --maxmemory-policy noeviction
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - noeviction
     volumes:
       - redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
-      timeout: 3s
-      retries: 5
+      timeout: 5s
+      retries: 10
+    networks:
+      - inkstack_net
 
   web:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
     command: >
-      sh -c "uv run --no-sync python manage.py migrate --noinput &&
-             uv run --no-sync gunicorn inkstack.wsgi:application --bind 0.0.0.0:8000 --workers 3 --reload"
+      uv run --no-sync gunicorn inkstack.wsgi:application
+      --bind 0.0.0.0:8000
+      --workers 3
+      --timeout 30
     volumes:
       - ./inkstack:/app/inkstack
     ports:
       - "8000:8000"
     depends_on:
-      db:
+      pgbouncer-primary:
         condition: service_healthy
       redis:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/feed/global')\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - inkstack_net
 
   worker:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
     command: >
       uv run --no-sync celery -A inkstack worker
       --loglevel=info
@@ -53,11 +144,18 @@ services:
     volumes:
       - ./inkstack:/app/inkstack
     depends_on:
-      db:
+      pgbouncer-primary:
         condition: service_healthy
       redis:
         condition: service_healthy
+    networks:
+      - inkstack_net
 
 volumes:
-  postgres_data:
+  postgres_primary_data:
+  postgres_replica_data:
   redis_data:
+
+networks:
+  inkstack_net:
+    driver: bridge

@@ -24,6 +24,8 @@ User = get_user_model()
 
 
 class Phase3RedisCacheTests(APITransactionTestCase):
+    databases = "__all__"
+
     def setUp(self):
         cache.clear()
         self.alice = User.objects.create_user(
@@ -85,7 +87,7 @@ class Phase3RedisCacheTests(APITransactionTestCase):
         self.assertEqual(res2.data, res1.data)
 
         # Different page_size must miss cache and query DB
-        with self.assertNumQueries(2):
+        with self.assertNumQueries(2, using="replica"):
             res3 = self.client.get(f"{global_url}?page_size=5")
         self.assertEqual(res3.status_code, status.HTTP_200_OK)
 
@@ -140,7 +142,7 @@ class Phase3RedisCacheTests(APITransactionTestCase):
         comments_url = reverse("article-comments", kwargs={"slug": self.article.slug})
         comm1 = self.client.get(comments_url)
         self.assertEqual(comm1.data["count"], 1)
-        with self.assertNumQueries(1):
+        with self.assertNumQueries(0):
             comm2 = self.client.get(comments_url)
         self.assertEqual(comm2.data, comm1.data)
 
@@ -310,6 +312,8 @@ class Phase3RedisCacheTests(APITransactionTestCase):
 
 
 class Phase3TransactionInvalidationTests(TransactionTestCase):
+    databases = "__all__"
+
     def setUp(self):
         cache.clear()
         self.alice = User.objects.create_user(

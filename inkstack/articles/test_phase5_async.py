@@ -34,6 +34,8 @@ User = get_user_model()
 
 
 class Phase5AsyncOutboxAndCeleryTests(APITransactionTestCase):
+    databases = "__all__"
+    
     def setUp(self):
         cache.clear()
         self.alice = User.objects.create_user(

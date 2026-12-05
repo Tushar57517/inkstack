@@ -19,6 +19,8 @@ User = get_user_model()
 
 
 class Phase4FeedGenerationTests(APITransactionTestCase):
+    databases = "__all__"
+    
     def setUp(self):
         cache.clear()
         self.alice = User.objects.create_user(

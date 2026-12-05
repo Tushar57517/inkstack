@@ -16,6 +16,8 @@ User = get_user_model()
 
 
 class ArticleAndFeedTests(APITransactionTestCase):
+    databases = "__all__"
+
     def setUp(self):
         cache.clear()
         self.alice = User.objects.create_user(
@@ -123,9 +125,9 @@ class ArticleAndFeedTests(APITransactionTestCase):
 
         from io import StringIO
         from django.core.management import call_command
-        
+
         Follow.objects.create(follower=self.bob, following=self.alice)
-        
+
         a1 = Article.objects.create(author=self.alice, title="Alice Older", content="Body 1")
         a1.publish()
         a2 = Article.objects.create(author=self.alice, title="Alice Newer", content="Body 2")
@@ -255,9 +257,10 @@ class ArticleAndFeedTests(APITransactionTestCase):
                     content=f"Comment {c_idx}",
                 )
 
+        cache.clear()
         # Constant query count regardless of number of articles:
         # 1 query for articles + author + profile + scalar subqueries, 1 query for prefetch tags
-        with self.assertNumQueries(2):
+        with self.assertNumQueries(2, using="replica"):
             res = self.client.get(self.global_feed_url)
 
         self.assertEqual(res.status_code, status.HTTP_200_OK)

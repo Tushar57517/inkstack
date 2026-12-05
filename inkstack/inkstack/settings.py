@@ -86,13 +86,46 @@ WSGI_APPLICATION = 'inkstack.wsgi.application'
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.postgresql",
-        "NAME": "inkstack_dev",
-        "USER": "inkstack_user",
-        "PASSWORD": "inkstack_dev_password_123",
-        "HOST": "db",
-        "PORT": "5432",
-    }
+        "NAME": "inkstack",
+        "USER": "inkstack",
+        "PASSWORD": "inkstack_password",
+        "HOST": "pgbouncer-primary",
+        "PORT": "6432",
+        "CONN_MAX_AGE": 0,
+        "DISABLE_SERVER_SIDE_CURSORS": True,
+        "OPTIONS": {
+            "connect_timeout": 5,
+            "prepare_threshold": None,
+        },
+        "TEST": {
+            "NAME": "test_inkstack",
+        },
+    },
+    "replica": {
+        "ENGINE": "django.db.backends.postgresql",
+        "NAME": "inkstack_replica",
+        "USER": "inkstack",
+        "PASSWORD": "inkstack_password",
+        "HOST": "pgbouncer-replica",
+        "PORT": "6432",
+        "CONN_MAX_AGE": 0,
+        "DISABLE_SERVER_SIDE_CURSORS": True,
+        "OPTIONS": {
+            "connect_timeout": 3,
+            "prepare_threshold": None,
+        },
+        "TEST": {
+            "MIRROR": "default",
+        },
+    },
 }
+
+DATABASE_ROUTERS = ["inkstack.db_routing.PrimaryReplicaRouter"]
+
+# Phase 6: Replica read routing & retention policy settings
+REPLICA_READS_ENABLED = True
+OUTBOX_RETENTION_DAYS = 14
+PROCESSED_EVENT_RETENTION_DAYS = 30
 
 AUTH_USER_MODEL = "account.CustomUser"
 

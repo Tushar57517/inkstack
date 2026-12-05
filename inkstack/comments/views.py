@@ -12,6 +12,7 @@ from inkstack.cache import (
     get_or_set_cached_response,
     invalidate_comment_caches,
 )
+from inkstack.db_routing import PRIMARY_DB, execute_with_replica_fallback
 from inkstack.pagination import StandardResultsSetPagination
 
 from .models import Comment
@@ -25,16 +26,17 @@ class ArticleCommentsAPIView(APIView):
             return [IsAuthenticated()]
         return [AllowAny()]
 
-    def _get_published_article_for_read(self, slug: str) -> Article:
+    def _get_published_article_for_read(self, slug: str, *, using: str = PRIMARY_DB) -> Article:
         return get_object_or_404(
-            Article.objects.only("id", "slug", "status"),
+            Article.objects.using(using).only("id", "slug", "status"),
             slug=slug,
             status=Article.Status.PUBLISHED,
         )
 
     def _get_published_article_for_write(self, slug: str) -> Article:
         return get_object_or_404(
-            Article.objects.select_related("author")
+            Article.objects.using(PRIMARY_DB)
+            .select_related("author")
             .prefetch_related("tags")
             .only("id", "slug", "status", "author_id", "author__username"),
             slug=slug,
@@ -42,30 +44,37 @@ class ArticleCommentsAPIView(APIView):
         )
 
     def get(self, request, slug: str):
-        article = self._get_published_article_for_read(slug)
-        cache_key = build_article_comments_key(article.slug, request.query_params)
+        cache_key = build_article_comments_key(slug, request.query_params)
 
         def produce_response() -> dict:
-            queryset = (
-                Comment.objects.filter(article=article)
-                .select_related("author", "author__profile")
-                .only(
-                    "id",
-                    "article_id",
-                    "content",
-                    "created_at",
-                    "updated_at",
-                    "author__id",
-                    "author__username",
-                    "author__profile__bio",
-                    "author__profile__profile_image",
+            def fetch_public_comments(db: str) -> dict:
+                article = self._get_published_article_for_read(slug, using=db)
+                queryset = (
+                    Comment.objects.using(db)
+                    .filter(article_id=article.id)
+                    .select_related("author", "author__profile")
+                    .only(
+                        "id",
+                        "article_id",
+                        "content",
+                        "created_at",
+                        "updated_at",
+                        "author__id",
+                        "author__username",
+                        "author__profile__bio",
+                        "author__profile__profile_image",
+                    )
+                    .order_by("created_at", "id")
                 )
-                .order_by("created_at", "id")
+                paginator = StandardResultsSetPagination()
+                page = paginator.paginate_queryset(queryset, request, view=self)
+                serializer = CommentSerializer(page, many=True)
+                return paginator.get_paginated_response(serializer.data).data
+
+            return execute_with_replica_fallback(
+                fetch_public_comments,
+                operation="public_article_comments",
             )
-            paginator = StandardResultsSetPagination()
-            page = paginator.paginate_queryset(queryset, request, view=self)
-            serializer = CommentSerializer(page, many=True)
-            return paginator.get_paginated_response(serializer.data).data
 
         payload = get_or_set_cached_response(
             cache_key=cache_key,
@@ -92,9 +101,11 @@ class ArticleCommentsAPIView(APIView):
                 )
             )
 
-        hydrated_comment = Comment.objects.select_related(
-            "author", "author__profile"
-        ).get(pk=comment.pk)
+        hydrated_comment = (
+            Comment.objects.using(PRIMARY_DB)
+            .select_related("author", "author__profile")
+            .get(pk=comment.pk)
+        )
         return Response(
             CommentSerializer(hydrated_comment).data,
             status=status.HTTP_201_CREATED,
@@ -107,7 +118,9 @@ class CommentDetailAPIView(APIView):
     def patch(self, request, id: int):
         with transaction.atomic():
             comment = get_object_or_404(
-                Comment.objects.select_related("author", "author__profile", "article"),
+                Comment.objects.using(PRIMARY_DB).select_related(
+                    "author", "author__profile", "article"
+                ),
                 pk=id,
             )
             self.check_object_permissions(request, comment)
@@ -126,9 +139,9 @@ class CommentDetailAPIView(APIView):
     def delete(self, request, id: int):
         with transaction.atomic():
             comment = get_object_or_404(
-                Comment.objects.select_related("article", "article__author").prefetch_related(
-                    "article__tags"
-                ),
+                Comment.objects.using(PRIMARY_DB)
+                .select_related("article", "article__author")
+                .prefetch_related("article__tags"),
                 pk=id,
             )
             self.check_object_permissions(request, comment)
