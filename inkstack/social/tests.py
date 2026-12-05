@@ -79,7 +79,7 @@ class SocialInteractionTests(APITestCase):
         self.assertEqual(res2.data["total_claps"], 25)
         self.assertEqual(Clap.objects.filter(user=self.bob, article=self.article).count(), 1)
 
-    def test_bookmarks_idempotency_and_deletion(self):
+    def test_bookmarks_idempotency_deletion_and_page_number_pagination(self):
         self.client.force_authenticate(user=self.bob)
         bookmark_url = reverse("article-bookmark", kwargs={"slug": self.article.slug})
         list_url = reverse("own-bookmarks")
@@ -90,9 +90,14 @@ class SocialInteractionTests(APITestCase):
         self.assertEqual(res2.status_code, status.HTTP_200_OK)
         self.assertEqual(Bookmark.objects.filter(user=self.bob, article=self.article).count(), 1)
 
-        list_res = self.client.get(list_url)
+        list_res = self.client.get(f"{list_url}?page=1&page_size=10")
+        self.assertEqual(list_res.status_code, status.HTTP_200_OK)
         self.assertEqual(list_res.data["count"], 1)
 
         del_res = self.client.delete(bookmark_url)
         self.assertEqual(del_res.status_code, status.HTTP_204_NO_CONTENT)
         self.assertEqual(Bookmark.objects.count(), 0)
+
+    def test_follow_index_registered(self):
+        follow_index_names = {idx.name for idx in Follow._meta.indexes}
+        self.assertIn("idx_follow_following_created", follow_index_names)

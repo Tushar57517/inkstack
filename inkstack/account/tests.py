@@ -4,6 +4,7 @@ from rest_framework import status
 from rest_framework.test import APITestCase
 
 from account.models import UserProfile
+from social.models import Follow
 
 User = get_user_model()
 
@@ -82,3 +83,45 @@ class AuthenticationAndProfileTests(APITestCase):
             format="json",
         )
         self.assertEqual(reuse_res.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_public_profile_counts_and_page_number_pagination_retained(self):
+        alice = User.objects.create_user(
+            username="alice", email="alice@example.com", password="StrongPassword123!"
+        )
+        UserProfile.objects.create(user=alice, bio="Writer")
+
+        bob = User.objects.create_user(
+            username="bob", email="bob@example.com", password="StrongPassword123!"
+        )
+        UserProfile.objects.create(user=bob)
+
+        charlie = User.objects.create_user(
+            username="charlie", email="charlie@example.com", password="StrongPassword123!"
+        )
+        UserProfile.objects.create(user=charlie)
+
+        # 2 followers for Alice (Bob, Charlie), 1 following for Alice (Bob)
+        Follow.objects.create(follower=bob, following=alice)
+        Follow.objects.create(follower=charlie, following=alice)
+        Follow.objects.create(follower=alice, following=bob)
+
+        public_url = reverse("public-profile", kwargs={"username": "alice"})
+        with self.assertNumQueries(1):
+            res = self.client.get(public_url)
+
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data["followers_count"], 2)
+        self.assertEqual(res.data["following_count"], 1)
+
+        # Followers and following lists retain page-number pagination ('count' present)
+        followers_url = reverse("user-followers", kwargs={"username": "alice"})
+        followers_res = self.client.get(f"{followers_url}?page=1&page_size=1")
+        self.assertEqual(followers_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(followers_res.data["count"], 2)
+        self.assertEqual(len(followers_res.data["results"]), 1)
+
+        following_url = reverse("user-following", kwargs={"username": "alice"})
+        following_res = self.client.get(f"{following_url}?page=1&page_size=1")
+        self.assertEqual(following_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(following_res.data["count"], 1)
+        self.assertEqual(len(following_res.data["results"]), 1)

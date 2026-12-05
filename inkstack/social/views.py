@@ -22,7 +22,7 @@ class FollowToggleAPIView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, username: str):
-        target_user = get_object_or_404(User, username=username)
+        target_user = get_object_or_404(User.objects.only("id", "username"), username=username)
         if target_user.id == request.user.id:
             return Response(
                 {"detail": "You cannot follow yourself."},
@@ -38,7 +38,7 @@ class FollowToggleAPIView(APIView):
         return Response(serializer.data, status=response_status)
 
     def delete(self, request, username: str):
-        target_user = get_object_or_404(User, username=username)
+        target_user = get_object_or_404(User.objects.only("id", "username"), username=username)
         follow_obj = get_object_or_404(
             Follow,
             follower=request.user,
@@ -53,7 +53,7 @@ class ArticleClapAPIView(APIView):
 
     def _get_published_article(self, slug: str) -> Article:
         return get_object_or_404(
-            Article,
+            Article.objects.only("id", "slug", "status"),
             slug=slug,
             status=Article.Status.PUBLISHED,
         )
@@ -97,7 +97,7 @@ class ArticleBookmarkAPIView(APIView):
 
     def post(self, request, slug: str):
         article = get_object_or_404(
-            Article,
+            Article.objects.only("id", "slug", "status"),
             slug=slug,
             status=Article.Status.PUBLISHED,
         )
@@ -116,7 +116,7 @@ class ArticleBookmarkAPIView(APIView):
         )
 
     def delete(self, request, slug: str):
-        article = get_object_or_404(Article, slug=slug)
+        article = get_object_or_404(Article.objects.only("id", "slug"), slug=slug)
         bookmark_obj = get_object_or_404(
             Bookmark,
             user=request.user,
@@ -131,12 +131,12 @@ class OwnBookmarksListAPIView(APIView):
 
     def get(self, request):
         queryset = (
-            get_annotated_articles_queryset()
+            get_annotated_articles_queryset(include_content=False)
             .filter(
                 bookmarks__user=request.user,
                 status=Article.Status.PUBLISHED,
             )
-            .order_by("-bookmarks__created_at")
+            .order_by("-bookmarks__created_at", "-id")
         )
         paginator = StandardResultsSetPagination()
         page = paginator.paginate_queryset(queryset, request, view=self)

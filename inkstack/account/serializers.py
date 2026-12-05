@@ -1,5 +1,6 @@
 from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ObjectDoesNotExist
 from django.db import transaction
 from rest_framework import serializers
 
@@ -9,12 +10,26 @@ User = get_user_model()
 
 
 class UserSummarySerializer(serializers.ModelSerializer):
-    profile_image = serializers.CharField(source="profile.profile_image", read_only=True)
-    bio = serializers.CharField(source="profile.bio", read_only=True)
+    profile_image = serializers.SerializerMethodField()
+    bio = serializers.SerializerMethodField()
 
     class Meta:
         model = User
         fields = ["id", "username", "bio", "profile_image"]
+
+    def _get_cached_profile(self, obj):
+        try:
+            return obj.profile
+        except ObjectDoesNotExist:
+            return None
+
+    def get_bio(self, obj) -> str:
+        profile = self._get_cached_profile(obj)
+        return profile.bio if profile is not None else ""
+
+    def get_profile_image(self, obj) -> str:
+        profile = self._get_cached_profile(obj)
+        return profile.profile_image if profile is not None else ""
 
 
 class UserRegistrationSerializer(serializers.ModelSerializer):

@@ -20,6 +20,12 @@ class Comment(models.Model):
 
     class Meta:
         ordering = ["created_at", "id"]
+        indexes = [
+            models.Index(
+                fields=["article", "created_at", "id"],
+                name="idx_comment_article_created_id",
+            ),
+        ]
 
     def __str__(self) -> str:
         return f"Comment({self.id}) by {self.author} on {self.article_id}"

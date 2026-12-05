@@ -20,7 +20,7 @@ class ArticleCommentsAPIView(APIView):
 
     def _get_published_article(self, slug: str) -> Article:
         return get_object_or_404(
-            Article,
+            Article.objects.only("id", "slug", "status"),
             slug=slug,
             status=Article.Status.PUBLISHED,
         )
@@ -30,6 +30,17 @@ class ArticleCommentsAPIView(APIView):
         queryset = (
             Comment.objects.filter(article=article)
             .select_related("author", "author__profile")
+            .only(
+                "id",
+                "article_id",
+                "content",
+                "created_at",
+                "updated_at",
+                "author__id",
+                "author__username",
+                "author__profile__bio",
+                "author__profile__profile_image",
+            )
             .order_by("created_at", "id")
         )
         paginator = StandardResultsSetPagination()
@@ -42,8 +53,11 @@ class ArticleCommentsAPIView(APIView):
         serializer = CommentSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         comment = serializer.save(article=article, author=request.user)
+        hydrated_comment = Comment.objects.select_related(
+            "author", "author__profile"
+        ).get(pk=comment.pk)
         return Response(
-            CommentSerializer(comment).data,
+            CommentSerializer(hydrated_comment).data,
             status=status.HTTP_201_CREATED,
         )
 
@@ -52,7 +66,10 @@ class CommentDetailAPIView(APIView):
     permission_classes = [IsAuthenticated, IsCommentAuthor]
 
     def patch(self, request, id: int):
-        comment = get_object_or_404(Comment, pk=id)
+        comment = get_object_or_404(
+            Comment.objects.select_related("author", "author__profile"),
+            pk=id,
+        )
         self.check_object_permissions(request, comment)
         serializer = CommentSerializer(comment, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)

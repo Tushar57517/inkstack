@@ -30,6 +30,12 @@ class Follow(models.Model):
                 name="prevent_self_follow",
             ),
         ]
+        indexes = [
+            models.Index(
+                fields=["following", "-created_at"],
+                name="idx_follow_following_created",
+            ),
+        ]
         ordering = ["-created_at"]
 
     def clean(self):

@@ -73,3 +73,27 @@ class CommentTests(APITestCase):
         del_res = self.client.delete(comment_detail_url)
         self.assertEqual(del_res.status_code, status.HTTP_204_NO_CONTENT)
         self.assertFalse(Comment.objects.filter(pk=comment_id).exists())
+
+    def test_comments_list_retains_page_number_pagination_and_avoids_n_plus_one(self):
+        for idx in range(4):
+            Comment.objects.create(
+                article=self.published_article,
+                author=self.bob if idx % 2 == 0 else self.alice,
+                content=f"Comment {idx}",
+            )
+
+        pub_comments_url = reverse(
+            "article-comments", kwargs={"slug": self.published_article.slug}
+        )
+
+        # 1 query for article lookup, 1 query for count, 1 query for comments + author + profile
+        with self.assertNumQueries(3):
+            res = self.client.get(f"{pub_comments_url}?page=1&page_size=2")
+
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data["count"], 4)
+        self.assertEqual(len(res.data["results"]), 2)
+        self.assertIsNotNone(res.data["next"])
+
+        comment_index_names = {idx.name for idx in Comment._meta.indexes}
+        self.assertIn("idx_comment_article_created_id", comment_index_names)

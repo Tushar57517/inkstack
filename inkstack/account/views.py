@@ -1,5 +1,6 @@
 from django.contrib.auth import get_user_model
-from django.db.models import Count
+from django.db.models import Count, IntegerField, OuterRef, Subquery, Value
+from  django.db.models.functions import Coalesce
 from django.shortcuts import get_object_or_404
 from rest_framework import status
 from rest_framework.permissions import AllowAny, IsAuthenticated
@@ -7,6 +8,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from inkstack.pagination import StandardResultsSetPagination
+from social.models import Follow
 
 from .models import UserProfile
 from .serializers import (
@@ -60,9 +62,28 @@ class PublicProfileAPIView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request, username: str):
+        followers_subquery = (
+            Follow.objects.filter(following_id=OuterRef("user_id"))
+            .values("following_id")
+            .annotate(total=Count("id"))
+            .values("total")[:1]
+        )
+        following_subquery = (
+            Follow.objects.filter(follower_id=OuterRef("user_id"))
+            .values("follower_id")
+            .annotate(total=Count("id"))
+            .values("total")[:1]
+        )
+
         queryset = UserProfile.objects.select_related("user").annotate(
-            followers_count=Count("user__follower_relations", distinct=True),
-            following_count=Count("user__following_relations", distinct=True),
+            followers_count=Coalesce(
+                Subquery(followers_subquery, output_field=IntegerField()),
+                Value(0),
+            ),
+            following_count=Coalesce(
+                Subquery(following_subquery, output_field=IntegerField()),
+                Value(0),
+            ),
         )
         profile = get_object_or_404(queryset, user__username=username)
         serializer = PublicProfileSerializer(profile)
@@ -73,11 +94,12 @@ class UserFollowersListAPIView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request, username: str):
-        target_user = get_object_or_404(User, username=username)
+        target_user = get_object_or_404(User.objects.only("id", "username"), username=username)
         followers = (
             User.objects.filter(following_relations__following=target_user)
             .select_related("profile")
-            .order_by("-following_relations__created_at")
+            .only("id", "username", "profile__bio", "profile__profile_image")
+            .order_by("-following_relations__created_at", "-id")
         )
         paginator = StandardResultsSetPagination()
         page = paginator.paginate_queryset(followers, request, view=self)
@@ -89,11 +111,12 @@ class UserFollowingListAPIView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request, username: str):
-        target_user = get_object_or_404(User, username=username)
+        target_user = get_object_or_404(User.objects.only("id", "username"), username=username)
         following = (
             User.objects.filter(follower_relations__follower=target_user)
             .select_related("profile")
-            .order_by("-follower_relations__created_at")
+            .only("id", "username", "profile__bio", "profile__profile_image")
+            .order_by("-follower_relations__created_at", "-id")
         )
         paginator = StandardResultsSetPagination()
         page = paginator.paginate_queryset(following, request, view=self)

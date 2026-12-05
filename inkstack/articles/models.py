@@ -53,7 +53,17 @@ class Article(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        ordering = ["-published_at", "-created_at"]
+        ordering = ["-published_at", "-id"]
+        indexes = [
+            models.Index(
+                fields=["status", "-published_at", "-id"],
+                name="idx_article_status_pub_id",
+            ),
+            models.Index(
+                fields=["author", "status", "-published_at", "-id"],
+                name="idx_article_auth_stat_pub_id",
+            ),
+        ]
 
     def _generate_unique_slug(self) -> str:
         base_slug = slugify(self.title)[:240] or f"article-{uuid.uuid4().hex[:8]}"
