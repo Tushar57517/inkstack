@@ -1,12 +1,19 @@
 from django.contrib.auth import get_user_model
+from django.db import transaction
 from django.db.models import Count, IntegerField, OuterRef, Subquery, Value
-from  django.db.models.functions import Coalesce
+from django.db.models.functions import Coalesce
 from django.shortcuts import get_object_or_404
 from rest_framework import status
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from inkstack.cache import (
+    CacheTTL,
+    build_public_profile_key,
+    get_or_set_cached_response,
+    invalidate_profile_cache,
+)
 from inkstack.pagination import StandardResultsSetPagination
 from social.models import Follow
 
@@ -51,10 +58,13 @@ class OwnProfileAPIView(APIView):
         return Response(serializer.data, status=status.HTTP_200_OK)
 
     def patch(self, request):
-        profile = self.get_profile(request.user)
-        serializer = OwnProfileSerializer(profile, data=request.data, partial=True)
-        serializer.is_valid(raise_exception=True)
-        serializer.save()
+        with transaction.atomic():
+            profile = self.get_profile(request.user)
+            serializer = OwnProfileSerializer(profile, data=request.data, partial=True)
+            serializer.is_valid(raise_exception=True)
+            serializer.save()
+            username = request.user.username
+            transaction.on_commit(lambda: invalidate_profile_cache(username))
         return Response(serializer.data, status=status.HTTP_200_OK)
 
 
@@ -62,32 +72,41 @@ class PublicProfileAPIView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request, username: str):
-        followers_subquery = (
-            Follow.objects.filter(following_id=OuterRef("user_id"))
-            .values("following_id")
-            .annotate(total=Count("id"))
-            .values("total")[:1]
-        )
-        following_subquery = (
-            Follow.objects.filter(follower_id=OuterRef("user_id"))
-            .values("follower_id")
-            .annotate(total=Count("id"))
-            .values("total")[:1]
-        )
+        cache_key = build_public_profile_key(username)
 
-        queryset = UserProfile.objects.select_related("user").annotate(
-            followers_count=Coalesce(
-                Subquery(followers_subquery, output_field=IntegerField()),
-                Value(0),
-            ),
-            following_count=Coalesce(
-                Subquery(following_subquery, output_field=IntegerField()),
-                Value(0),
-            ),
+        def produce_response() -> dict:
+            followers_subquery = (
+                Follow.objects.filter(following_id=OuterRef("user_id"))
+                .values("following_id")
+                .annotate(total=Count("id"))
+                .values("total")[:1]
+            )
+            following_subquery = (
+                Follow.objects.filter(follower_id=OuterRef("user_id"))
+                .values("follower_id")
+                .annotate(total=Count("id"))
+                .values("total")[:1]
+            )
+
+            queryset = UserProfile.objects.select_related("user").annotate(
+                followers_count=Coalesce(
+                    Subquery(followers_subquery, output_field=IntegerField()),
+                    Value(0),
+                ),
+                following_count=Coalesce(
+                    Subquery(following_subquery, output_field=IntegerField()),
+                    Value(0),
+                ),
+            )
+            profile = get_object_or_404(queryset, user__username=username)
+            return PublicProfileSerializer(profile).data
+
+        payload = get_or_set_cached_response(
+            cache_key=cache_key,
+            timeout=CacheTTL.PUBLIC_PROFILE,
+            producer=produce_response,
         )
-        profile = get_object_or_404(queryset, user__username=username)
-        serializer = PublicProfileSerializer(profile)
-        return Response(serializer.data, status=status.HTTP_200_OK)
+        return Response(payload, status=status.HTTP_200_OK)
 
 
 class UserFollowersListAPIView(APIView):

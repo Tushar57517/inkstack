@@ -1,4 +1,5 @@
 from django.contrib.auth import get_user_model
+from django.db import transaction
 from django.db.models import Sum, Value
 from django.db.models.functions import Coalesce
 from django.shortcuts import get_object_or_404
@@ -10,6 +11,7 @@ from rest_framework.views import APIView
 from articles.models import Article
 from articles.serializers import ArticleListSerializer
 from articles.views import get_annotated_articles_queryset
+from inkstack.cache import invalidate_clap_caches, invalidate_follow_caches
 from inkstack.pagination import StandardResultsSetPagination
 
 from .models import Bookmark, Clap, Follow
@@ -29,22 +31,46 @@ class FollowToggleAPIView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        follow_obj, created = Follow.objects.get_or_create(
-            follower=request.user,
-            following=target_user,
-        )
+        with transaction.atomic():
+            follow_obj, created = Follow.objects.get_or_create(
+                follower=request.user,
+                following=target_user,
+            )
+            if created:
+                follower_id = request.user.id
+                follower_username = request.user.username
+                following_username = target_user.username
+                transaction.on_commit(
+                    lambda: invalidate_follow_caches(
+                        follower_id=follower_id,
+                        follower_username=follower_username,
+                        following_username=following_username,
+                    )
+                )
+
         serializer = FollowSerializer(follow_obj)
         response_status = status.HTTP_201_CREATED if created else status.HTTP_200_OK
         return Response(serializer.data, status=response_status)
 
     def delete(self, request, username: str):
         target_user = get_object_or_404(User.objects.only("id", "username"), username=username)
-        follow_obj = get_object_or_404(
-            Follow,
-            follower=request.user,
-            following=target_user,
-        )
-        follow_obj.delete()
+        with transaction.atomic():
+            follow_obj = get_object_or_404(
+                Follow,
+                follower=request.user,
+                following=target_user,
+            )
+            follow_obj.delete()
+            follower_id = request.user.id
+            follower_username = request.user.username
+            following_username = target_user.username
+            transaction.on_commit(
+                lambda: invalidate_follow_caches(
+                    follower_id=follower_id,
+                    follower_username=follower_username,
+                    following_username=following_username,
+                )
+            )
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -53,7 +79,9 @@ class ArticleClapAPIView(APIView):
 
     def _get_published_article(self, slug: str) -> Article:
         return get_object_or_404(
-            Article.objects.only("id", "slug", "status"),
+            Article.objects.select_related("author")
+            .prefetch_related("tags")
+            .only("id", "slug", "status", "author_id", "author__username"),
             slug=slug,
             status=Article.Status.PUBLISHED,
         )
@@ -65,16 +93,28 @@ class ArticleClapAPIView(APIView):
         return result["total"]
 
     def post(self, request, slug: str):
-        article = self._get_published_article(slug)
         serializer = ClapWriteSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
-        clap_obj, created = Clap.objects.update_or_create(
-            user=request.user,
-            article=article,
-            defaults={"count": serializer.validated_data["count"]},
-        )
-        total_claps = self._get_total_claps(article)
+        with transaction.atomic():
+            article = self._get_published_article(slug)
+            clap_obj, created = Clap.objects.update_or_create(
+                user=request.user,
+                article=article,
+                defaults={"count": serializer.validated_data["count"]},
+            )
+            total_claps = self._get_total_claps(article)
+            article_slug = article.slug
+            author_username = article.author.username
+            tag_slugs = list(article.tags.values_list("slug", flat=True))
+            transaction.on_commit(
+                lambda: invalidate_clap_caches(
+                    article_slug=article_slug,
+                    author_username=author_username,
+                    tag_slugs=tag_slugs,
+                )
+            )
+
         response_status = status.HTTP_201_CREATED if created else status.HTTP_200_OK
         return Response(
             {
@@ -86,9 +126,20 @@ class ArticleClapAPIView(APIView):
         )
 
     def delete(self, request, slug: str):
-        article = self._get_published_article(slug)
-        clap_obj = get_object_or_404(Clap, user=request.user, article=article)
-        clap_obj.delete()
+        with transaction.atomic():
+            article = self._get_published_article(slug)
+            clap_obj = get_object_or_404(Clap, user=request.user, article=article)
+            clap_obj.delete()
+            article_slug = article.slug
+            author_username = article.author.username
+            tag_slugs = list(article.tags.values_list("slug", flat=True))
+            transaction.on_commit(
+                lambda: invalidate_clap_caches(
+                    article_slug=article_slug,
+                    author_username=author_username,
+                    tag_slugs=tag_slugs,
+                )
+            )
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 

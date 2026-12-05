@@ -1,10 +1,11 @@
 from datetime import timedelta
 
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework import status
-from rest_framework.test import APITestCase
+from rest_framework.test import APITransactionTestCase
 
 from account.models import UserProfile
 from articles.models import Article, Tag
@@ -14,8 +15,9 @@ from social.models import Clap, Follow
 User = get_user_model()
 
 
-class ArticleAndFeedTests(APITestCase):
+class ArticleAndFeedTests(APITransactionTestCase):
     def setUp(self):
+        cache.clear()
         self.alice = User.objects.create_user(
             username="alice", email="alice@example.com", password="StrongPassword123!"
         )
