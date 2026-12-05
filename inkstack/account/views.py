@@ -1,0 +1,101 @@
+from django.contrib.auth import get_user_model
+from django.db.models import Count
+from django.shortcuts import get_object_or_404
+from rest_framework import status
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from inkstack.pagination import StandardResultsSetPagination
+
+from .models import UserProfile
+from .serializers import (
+    OwnProfileSerializer,
+    PublicProfileSerializer,
+    UserRegistrationSerializer,
+    UserSummarySerializer,
+)
+
+User = get_user_model()
+
+
+class UserRegistrationAPIView(APIView):
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        serializer = UserRegistrationSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        user = serializer.save()
+        return Response(
+            {
+                "id": user.id,
+                "username": user.username,
+                "email": user.email,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class OwnProfileAPIView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get_profile(self, user):
+        profile, _ = UserProfile.objects.select_related("user").get_or_create(user=user)
+        return profile
+
+    def get(self, request):
+        profile = self.get_profile(request.user)
+        serializer = OwnProfileSerializer(profile)
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+    def patch(self, request):
+        profile = self.get_profile(request.user)
+        serializer = OwnProfileSerializer(profile, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+
+class PublicProfileAPIView(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request, username: str):
+        queryset = UserProfile.objects.select_related("user").annotate(
+            followers_count=Count("user__follower_relations", distinct=True),
+            following_count=Count("user__following_relations", distinct=True),
+        )
+        profile = get_object_or_404(queryset, user__username=username)
+        serializer = PublicProfileSerializer(profile)
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+
+class UserFollowersListAPIView(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request, username: str):
+        target_user = get_object_or_404(User, username=username)
+        followers = (
+            User.objects.filter(following_relations__following=target_user)
+            .select_related("profile")
+            .order_by("-following_relations__created_at")
+        )
+        paginator = StandardResultsSetPagination()
+        page = paginator.paginate_queryset(followers, request, view=self)
+        serializer = UserSummarySerializer(page, many=True)
+        return paginator.get_paginated_response(serializer.data)
+
+
+class UserFollowingListAPIView(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request, username: str):
+        target_user = get_object_or_404(User, username=username)
+        following = (
+            User.objects.filter(follower_relations__follower=target_user)
+            .select_related("profile")
+            .order_by("-follower_relations__created_at")
+        )
+        paginator = StandardResultsSetPagination()
+        page = paginator.paginate_queryset(following, request, view=self)
+        serializer = UserSummarySerializer(page, many=True)
+        return paginator.get_paginated_response(serializer.data)

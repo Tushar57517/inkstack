@@ -1,0 +1,75 @@
+from django.contrib.auth import get_user_model
+from django.urls import reverse
+from rest_framework import status
+from rest_framework.test import APITestCase
+
+from account.models import UserProfile
+from articles.models import Article
+from comments.models import Comment
+
+User = get_user_model()
+
+
+class CommentTests(APITestCase):
+    def setUp(self):
+        self.alice = User.objects.create_user(
+            username="alice", email="alice@example.com", password="StrongPassword123!"
+        )
+        UserProfile.objects.create(user=self.alice)
+
+        self.bob = User.objects.create_user(
+            username="bob", email="bob@example.com", password="StrongPassword123!"
+        )
+        UserProfile.objects.create(user=self.bob)
+
+        self.published_article = Article.objects.create(
+            author=self.alice, title="Published Post", content="Body"
+        )
+        self.published_article.publish()
+
+        self.draft_article = Article.objects.create(
+            author=self.alice, title="Draft Post", content="Secret draft"
+        )
+
+    def test_comment_creation_permissions_and_lifecycle(self):
+        pub_comments_url = reverse(
+            "article-comments", kwargs={"slug": self.published_article.slug}
+        )
+        draft_comments_url = reverse(
+            "article-comments", kwargs={"slug": self.draft_article.slug}
+        )
+
+        self.client.force_authenticate(user=self.bob)
+
+        # Cannot comment on draft
+        draft_res = self.client.post(
+            draft_comments_url, {"content": "Trying to comment on draft"}, format="json"
+        )
+        self.assertEqual(draft_res.status_code, status.HTTP_404_NOT_FOUND)
+
+        # Can comment on published article
+        create_res = self.client.post(
+            pub_comments_url, {"content": "Excellent explanation!"}, format="json"
+        )
+        self.assertEqual(create_res.status_code, status.HTTP_201_CREATED)
+        comment_id = create_res.data["id"]
+        comment_detail_url = reverse("comment-detail", kwargs={"id": comment_id})
+
+        # Another user (Alice) cannot edit Bob's comment
+        self.client.force_authenticate(user=self.alice)
+        forbidden_edit = self.client.patch(
+            comment_detail_url, {"content": "Tampered"}, format="json"
+        )
+        self.assertEqual(forbidden_edit.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Author (Bob) can edit and delete his comment
+        self.client.force_authenticate(user=self.bob)
+        edit_res = self.client.patch(
+            comment_detail_url, {"content": "Updated explanation!"}, format="json"
+        )
+        self.assertEqual(edit_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(edit_res.data["content"], "Updated explanation!")
+
+        del_res = self.client.delete(comment_detail_url)
+        self.assertEqual(del_res.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertFalse(Comment.objects.filter(pk=comment_id).exists())

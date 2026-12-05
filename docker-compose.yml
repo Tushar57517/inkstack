@@ -1,0 +1,34 @@
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: inkstack_db
+    environment:
+      POSTGRES_DB: inkstack_dev
+      POSTGRES_USER: inkstack_user
+      POSTGRES_PASSWORD: inkstack_dev_password_123
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U inkstack_user -d inkstack_dev"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: inkstack_web
+    command: uv run --no-sync gunicorn inkstack.wsgi:application --bind 0.0.0.0:8000 --workers 2 --reload
+    volumes:
+      - ./inkstack:/app/inkstack
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
