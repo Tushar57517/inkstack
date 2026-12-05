@@ -34,6 +34,13 @@ from .serializers import (
     TagSerializer,
 )
 
+from articles.services.feed_service import (
+    fetch_merged_following_page,
+    get_author_follower_ids,
+    publish_article_with_fanout,
+    unpublish_article_and_cleanup,
+)
+
 User = get_user_model()
 
 
@@ -266,24 +273,20 @@ class ArticlePublishAPIView(APIView):
     permission_classes = [IsAuthenticated, IsArticleAuthor]
 
     def post(self, request, slug: str):
-        with transaction.atomic():
-            article = get_object_or_404(
-                Article.objects.select_related("author").prefetch_related("tags"),
-                slug=slug,
-            )
-            self.check_object_permissions(request, article)
-            article.publish()
+        article = get_object_or_404(
+            Article.objects.select_related("author", "author__profile").prefetch_related("tags"),
+            slug=slug,
+        )
+        self.check_object_permissions(request, article)
 
-            tag_slugs = list(article.tags.values_list("slug", flat=True))
-            author_username = article.author.username
-            follower_ids = list(
-                Follow.objects.filter(following_id=article.author_id).values_list(
-                    "follower_id", flat=True
-                )
-            )
+        with transaction.atomic():
+            published_article, follower_ids = publish_article_with_fanout(article)
+            tag_slugs = list(published_article.tags.values_list("slug", flat=True))
+            author_username = published_article.author.username
+            article_slug = published_article.slug
             transaction.on_commit(
                 lambda: invalidate_article_caches(
-                    slug=article.slug,
+                    slug=article_slug,
                     author_username=author_username,
                     tag_slugs=tag_slugs,
                     follower_ids=follower_ids,
@@ -291,37 +294,30 @@ class ArticlePublishAPIView(APIView):
                 )
             )
 
-        annotated_article = get_annotated_articles_queryset(include_content=True).get(
-            pk=article.pk
+        hydrated = get_annotated_articles_queryset(include_content=True).get(
+            pk=published_article.pk
         )
-        return Response(
-            ArticleDetailSerializer(annotated_article).data,
-            status=status.HTTP_200_OK,
-        )
+        return Response(ArticleDetailSerializer(hydrated).data, status=status.HTTP_200_OK)
 
 
 class ArticleUnpublishAPIView(APIView):
     permission_classes = [IsAuthenticated, IsArticleAuthor]
 
     def post(self, request, slug: str):
-        with transaction.atomic():
-            article = get_object_or_404(
-                Article.objects.select_related("author").prefetch_related("tags"),
-                slug=slug,
-            )
-            self.check_object_permissions(request, article)
-            article.unpublish()
+        article = get_object_or_404(
+            Article.objects.select_related("author", "author__profile").prefetch_related("tags"),
+            slug=slug,
+        )
+        self.check_object_permissions(request, article)
 
-            tag_slugs = list(article.tags.values_list("slug", flat=True))
-            author_username = article.author.username
-            follower_ids = list(
-                Follow.objects.filter(following_id=article.author_id).values_list(
-                    "follower_id", flat=True
-                )
-            )
+        with transaction.atomic():
+            unpublished_article, follower_ids = unpublish_article_and_cleanup(article)
+            tag_slugs = list(unpublished_article.tags.values_list("slug", flat=True))
+            author_username = unpublished_article.author.username
+            article_slug = unpublished_article.slug
             transaction.on_commit(
                 lambda: invalidate_article_caches(
-                    slug=article.slug,
+                    slug=article_slug,
                     author_username=author_username,
                     tag_slugs=tag_slugs,
                     follower_ids=follower_ids,
@@ -329,13 +325,10 @@ class ArticleUnpublishAPIView(APIView):
                 )
             )
 
-        annotated_article = get_annotated_articles_queryset(include_content=True).get(
-            pk=article.pk
+        hydrated = get_annotated_articles_queryset(include_content=True).get(
+            pk=unpublished_article.pk
         )
-        return Response(
-            ArticleDetailSerializer(annotated_article).data,
-            status=status.HTTP_200_OK,
-        )
+        return Response(ArticleDetailSerializer(hydrated).data, status=status.HTTP_200_OK)
 
 
 class OwnArticlesListAPIView(APIView):
@@ -464,24 +457,22 @@ class FollowingFeedAPIView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        # Authorization runs first via IsAuthenticated; key is scoped to request.user.id
         cache_key = build_following_feed_key(request.user.id, request.query_params)
+        request_path = request.build_absolute_uri(request.path)
 
         def produce_response() -> dict:
-            following_subquery = Follow.objects.filter(
-                follower=request.user,
-                following_id=OuterRef("author_id"),
+            page_data = fetch_merged_following_page(
+                user_id=request.user.id,
+                base_articles_queryset=get_annotated_articles_queryset(include_content=False),
+                query_params=request.query_params,
+                request_path=request_path,
             )
-            queryset = (
-                get_annotated_articles_queryset(include_content=False)
-                .filter(status=Article.Status.PUBLISHED)
-                .filter(Exists(following_subquery))
-                .order_by("-published_at", "-id")
-            )
-            paginator = ArticleCursorPagination()
-            page = paginator.paginate_queryset(queryset, request, view=self)
-            serializer = ArticleListSerializer(page, many=True)
-            return paginator.get_paginated_response(serializer.data).data
+            serializer = ArticleListSerializer(page_data["_ordered_articles"], many=True)
+            return {
+                "next": page_data["next"],
+                "previous": page_data["previous"],
+                "results": serializer.data,
+            }
 
         payload = get_or_set_cached_response(
             cache_key=cache_key,

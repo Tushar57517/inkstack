@@ -195,3 +195,5 @@ LOGGING = {
         },
     },
 }
+
+FEED_CELEBRITY_THRESHOLD = 10000

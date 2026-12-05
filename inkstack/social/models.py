@@ -35,6 +35,10 @@ class Follow(models.Model):
                 fields=["following", "-created_at"],
                 name="idx_follow_following_created",
             ),
+            models.Index(
+                fields=["following", "follower"],
+                name="idx_follow_following_follower",
+            ),
         ]
         ordering = ["-created_at"]
 
