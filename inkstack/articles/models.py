@@ -1,3 +1,5 @@
+import uuid
+
 from django.conf import settings
 from django.db import models
 from django.utils import timezone
@@ -52,6 +54,7 @@ class Article(models.Model):
         choices=FeedDistribution.choices,
         default=FeedDistribution.FANOUT,
     )
+    publication_version = models.PositiveIntegerField(default=0)
     tags = models.ManyToManyField(Tag, related_name="articles", blank=True)
     published_at = models.DateTimeField(null=True, blank=True, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -95,9 +98,12 @@ class Article(models.Model):
 
     def publish(self) -> None:
         self.status = self.Status.PUBLISHED
+        self.publication_version += 1
         if self.published_at is None:
             self.published_at = timezone.now()
-        self.save(update_fields=["status", "published_at", "updated_at"])
+        self.save(
+            update_fields=["status", "publication_version", "published_at", "updated_at"]
+        )
 
     def unpublish(self) -> None:
         self.status = self.Status.DRAFT
@@ -139,3 +145,78 @@ class FeedEntry(models.Model):
 
     def __str__(self) -> str:
         return f"FeedEntry(user={self.user_id}, article={self.article_id})"
+
+
+class OutboxEvent(models.Model):
+    class EventType(models.TextChoices):
+        ARTICLE_PUBLISHED = "article.published", "Article Published"
+        ARTICLE_UNPUBLISHED = "article.unpublished", "Article Unpublished"
+        ARTICLE_DELETED = "article.deleted", "Article Deleted"
+        USER_FOLLOWED = "user.followed", "User Followed"
+        USER_UNFOLLOWED = "user.unfollowed", "User Unfollowed"
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        PROCESSING = "processing", "Processing"
+        PUBLISHED = "published", "Published"
+        FAILED = "failed", "Failed"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    event_type = models.CharField(max_length=64, choices=EventType.choices)
+    aggregate_type = models.CharField(max_length=64)
+    aggregate_id = models.CharField(max_length=64)
+    payload = models.JSONField(default=dict)
+    status = models.CharField(
+        max_length=16,
+        choices=Status.choices,
+        default=Status.PENDING,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    published_at = models.DateTimeField(null=True, blank=True)
+    claimed_at = models.DateTimeField(null=True, blank=True)
+    claim_token = models.UUIDField(null=True, blank=True)
+    retry_count = models.PositiveIntegerField(default=0)
+    last_error = models.CharField(max_length=1000, blank=True, default="")
+
+    class Meta:
+        ordering = ["created_at"]
+        indexes = [
+            models.Index(
+                fields=["status", "created_at"],
+                name="idx_outbox_status_created",
+            ),
+            models.Index(
+                fields=["status", "claimed_at"],
+                name="idx_outbox_status_claimed",
+            ),
+            models.Index(
+                fields=["aggregate_type", "aggregate_id"],
+                name="idx_outbox_aggregate",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"OutboxEvent({self.id}, {self.event_type}, {self.status})"
+
+
+class ProcessedEvent(models.Model):
+    event_id = models.UUIDField()
+    consumer_name = models.CharField(max_length=128)
+    processed_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["event_id", "consumer_name"],
+                name="uq_processed_event_consumer",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["consumer_name", "processed_at"],
+                name="idx_proc_event_consumer_ts",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"ProcessedEvent({self.event_id}, {self.consumer_name})"

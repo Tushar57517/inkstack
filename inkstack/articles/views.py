@@ -36,10 +36,12 @@ from .serializers import (
 
 from articles.services.feed_service import (
     fetch_merged_following_page,
-    get_author_follower_ids,
-    publish_article_with_fanout,
-    unpublish_article_and_cleanup,
+    invalidate_follower_following_feeds_batched,
+    publish_article_with_outbox,
+    record_article_deleted_outbox,
+    unpublish_article_with_outbox,
 )
+from social.models import Follow
 
 User = get_user_model()
 
@@ -193,40 +195,46 @@ class ArticleDetailAPIView(APIView):
             return Response(draft_exc.payload, status=status.HTTP_200_OK)
 
     def patch(self, request, slug: str):
+        article = get_object_or_404(
+            Article.objects.select_related("author", "author__profile").prefetch_related("tags"),
+            slug=slug,
+        )
+        self.check_object_permissions(request, article)
+        old_tag_slugs = list(article.tags.values_list("slug", flat=True))
+
+        serializer = ArticleWriteSerializer(
+            article,
+            data=request.data,
+            partial=True,
+            context={"request": request},
+        )
+        serializer.is_valid(raise_exception=True)
+
         with transaction.atomic():
-            article = get_object_or_404(
-                Article.objects.select_related("author").prefetch_related("tags"),
-                slug=slug,
+            article = serializer.save()
+            is_published = article.status == Article.Status.PUBLISHED
+            tag_slugs = sorted(
+                set(old_tag_slugs) | set(article.tags.values_list("slug", flat=True))
             )
-            self.check_object_permissions(request, article)
-            old_tag_slugs = set(article.tags.values_list("slug", flat=True))
-            was_published = article.status == Article.Status.PUBLISHED
+            author_username = article.author.username
+            author_id = article.author_id
+            article_slug = article.slug
 
-            serializer = ArticleWriteSerializer(article, data=request.data, partial=True)
-            serializer.is_valid(raise_exception=True)
-            updated_article = serializer.save()
-
-            new_tag_slugs = set(updated_article.tags.values_list("slug", flat=True))
-            affected_tags = old_tag_slugs | new_tag_slugs
-            author_username = updated_article.author.username
-            updated_slug = updated_article.slug
-
-            transaction.on_commit(
-                lambda: invalidate_article_caches(
-                    slug=updated_slug,
+            def on_patch_commit():
+                invalidate_article_caches(
+                    slug=article_slug,
                     author_username=author_username,
-                    tag_slugs=affected_tags,
-                    invalidate_collections=was_published,
+                    tag_slugs=tag_slugs,
+                    follower_ids=None,
+                    invalidate_collections=is_published,
                 )
-            )
+                if is_published and Follow.objects.filter(following_id=author_id).count() <= 200:
+                    invalidate_follower_following_feeds_batched(author_id)
 
-        annotated_article = get_annotated_articles_queryset(include_content=True).get(
-            pk=updated_article.pk
-        )
-        return Response(
-            ArticleDetailSerializer(annotated_article).data,
-            status=status.HTTP_200_OK,
-        )
+            transaction.on_commit(on_patch_commit)
+
+        hydrated = get_annotated_articles_queryset(include_content=True).get(pk=article.pk)
+        return Response(ArticleDetailSerializer(hydrated).data, status=status.HTTP_200_OK)
 
     def delete(self, request, slug: str):
         with transaction.atomic():
@@ -235,29 +243,33 @@ class ArticleDetailAPIView(APIView):
                 slug=slug,
             )
             self.check_object_permissions(request, article)
+            article_id = article.id
+            article_slug = article.slug
+            author_id = article.author_id
+            author_username = article.author.username
+            publication_version = article.publication_version
             was_published = article.status == Article.Status.PUBLISHED
             tag_slugs = list(article.tags.values_list("slug", flat=True))
-            author_username = article.author.username
-            follower_ids = (
-                list(
-                    Follow.objects.filter(following_id=article.author_id).values_list(
-                        "follower_id", flat=True
-                    )
-                )
-                if was_published
-                else []
+
+            record_article_deleted_outbox(
+                article_id=article_id,
+                author_id=author_id,
+                publication_version=publication_version,
             )
             article.delete()
 
-            transaction.on_commit(
-                lambda: invalidate_article_caches(
-                    slug=slug,
+            def on_delete_commit():
+                invalidate_article_caches(
+                    slug=article_slug,
                     author_username=author_username,
                     tag_slugs=tag_slugs,
-                    follower_ids=follower_ids,
+                    follower_ids=None,
                     invalidate_collections=was_published,
                 )
-            )
+                if was_published and Follow.objects.filter(following_id=author_id).count() <= 200:
+                    invalidate_follower_following_feeds_batched(author_id)
+
+            transaction.on_commit(on_delete_commit)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -280,19 +292,24 @@ class ArticlePublishAPIView(APIView):
         self.check_object_permissions(request, article)
 
         with transaction.atomic():
-            published_article, follower_ids = publish_article_with_fanout(article)
+            published_article = publish_article_with_outbox(article)
             tag_slugs = list(published_article.tags.values_list("slug", flat=True))
             author_username = published_article.author.username
+            author_id = published_article.author_id
             article_slug = published_article.slug
-            transaction.on_commit(
-                lambda: invalidate_article_caches(
+
+            def on_publish_commit():
+                invalidate_article_caches(
                     slug=article_slug,
                     author_username=author_username,
                     tag_slugs=tag_slugs,
-                    follower_ids=follower_ids,
+                    follower_ids=None,
                     invalidate_collections=True,
                 )
-            )
+                if Follow.objects.filter(following_id=author_id).count() <= 200:
+                    invalidate_follower_following_feeds_batched(author_id)
+
+            transaction.on_commit(on_publish_commit)
 
         hydrated = get_annotated_articles_queryset(include_content=True).get(
             pk=published_article.pk
@@ -311,19 +328,24 @@ class ArticleUnpublishAPIView(APIView):
         self.check_object_permissions(request, article)
 
         with transaction.atomic():
-            unpublished_article, follower_ids = unpublish_article_and_cleanup(article)
+            unpublished_article = unpublish_article_with_outbox(article)
             tag_slugs = list(unpublished_article.tags.values_list("slug", flat=True))
             author_username = unpublished_article.author.username
+            author_id = unpublished_article.author_id
             article_slug = unpublished_article.slug
-            transaction.on_commit(
-                lambda: invalidate_article_caches(
+
+            def on_unpublish_commit():
+                invalidate_article_caches(
                     slug=article_slug,
                     author_username=author_username,
                     tag_slugs=tag_slugs,
-                    follower_ids=follower_ids,
+                    follower_ids=None,
                     invalidate_collections=True,
                 )
-            )
+                if Follow.objects.filter(following_id=author_id).count() <= 200:
+                    invalidate_follower_following_feeds_batched(author_id)
+
+            transaction.on_commit(on_unpublish_commit)
 
         hydrated = get_annotated_articles_queryset(include_content=True).get(
             pk=unpublished_article.pk

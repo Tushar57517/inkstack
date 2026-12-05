@@ -12,7 +12,8 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from rest_framework.exceptions import ValidationError
 
-from articles.models import Article, FeedEntry
+from articles.models import Article, FeedEntry, OutboxEvent
+from inkstack.cache import bump_generation, following_feed_gen_key
 from social.models import Follow
 
 FEED_BATCH_SIZE = 1000
@@ -31,105 +32,260 @@ def determine_distribution_strategy(author_id: int) -> str:
     return Article.FeedDistribution.FANOUT
 
 
-def get_author_follower_ids(author_id: int) -> list[int]:
-    return list(
-        Follow.objects.filter(following_id=author_id).values_list("follower_id", flat=True)
+def iter_author_follower_ids(author_id: int, batch_size: int = FEED_BATCH_SIZE):
+    return (
+        Follow.objects.filter(following_id=author_id)
+        .exclude(follower_id=author_id)
+        .values_list("follower_id", flat=True)
+        .iterator(chunk_size=batch_size)
     )
 
 
-def publish_article_with_fanout(article: Article) -> tuple[Article, list[int]]:
+def invalidate_follower_following_feeds_batched(
+    author_id: int,
+    batch_size: int = FEED_BATCH_SIZE,
+) -> int:
     """
-    Publish an article atomically:
-    1. Set status='published' and published_at (if unset).
-    2. Calculate distribution strategy from current follower count.
-    3. Persist article and fan out FeedEntry rows in batches if strategy == 'fanout'.
-       If strategy == 'hybrid', ensure no FeedEntry rows exist for this article.
-    Returns (published_article, follower_ids) for post-commit cache invalidation.
+    Invalidate per-user following-feed generation keys for an author's followers
+    using bounded iterator chunks rather than loading all follower IDs into memory.
+    """
+    invalidated = 0
+    for follower_id in iter_author_follower_ids(author_id, batch_size=batch_size):
+        bump_generation(following_feed_gen_key(follower_id))
+        invalidated += 1
+    return invalidated
+
+
+def publish_article_with_outbox(article: Article) -> Article:
+    """
+    Atomically publish an article, increment publication_version, determine its
+    distribution strategy, and record an `article.published` OutboxEvent.
     """
     with transaction.atomic():
         locked_article = Article.objects.select_for_update().get(pk=article.pk)
         locked_article.status = Article.Status.PUBLISHED
+        locked_article.publication_version += 1
         if locked_article.published_at is None:
             locked_article.published_at = timezone.now()
 
         strategy = determine_distribution_strategy(locked_article.author_id)
         locked_article.feed_distribution = strategy
         locked_article.save(
-            update_fields=["status", "published_at", "feed_distribution", "updated_at"]
+            update_fields=[
+                "status",
+                "publication_version",
+                "published_at",
+                "feed_distribution",
+                "updated_at",
+            ]
         )
 
-        follower_ids = get_author_follower_ids(locked_article.author_id)
+        OutboxEvent.objects.create(
+            event_type=OutboxEvent.EventType.ARTICLE_PUBLISHED,
+            aggregate_type="article",
+            aggregate_id=str(locked_article.id),
+            payload={
+                "article_id": locked_article.id,
+                "author_id": locked_article.author_id,
+                "publication_version": locked_article.publication_version,
+                "feed_distribution": locked_article.feed_distribution,
+            },
+        )
 
-        if strategy == Article.FeedDistribution.FANOUT:
-            if follower_ids:
-                batch: list[FeedEntry] = []
-                for follower_id in follower_ids:
-                    if follower_id == locked_article.author_id:
-                        continue
-                    batch.append(
-                        FeedEntry(
-                            user_id=follower_id,
-                            article_id=locked_article.id,
-                            published_at=locked_article.published_at,
-                        )
-                    )
-                    if len(batch) >= FEED_BATCH_SIZE:
-                        FeedEntry.objects.bulk_create(
-                            batch,
-                            batch_size=FEED_BATCH_SIZE,
-                            ignore_conflicts=True,
-                        )
-                        batch.clear()
-                if batch:
-                    FeedEntry.objects.bulk_create(
-                        batch,
-                        batch_size=FEED_BATCH_SIZE,
-                        ignore_conflicts=True,
-                    )
-        else:
-            FeedEntry.objects.filter(article_id=locked_article.id).delete()
-
-    return locked_article, follower_ids
+    return locked_article
 
 
-def unpublish_article_and_cleanup(article: Article) -> tuple[Article, list[int]]:
+def unpublish_article_with_outbox(article: Article) -> Article:
     """
-    Unpublish an article atomically, clear published_at per existing project
-    behavior, and remove all materialized FeedEntry rows.
-    Returns (unpublished_article, follower_ids) for post-commit cache invalidation.
+    Atomically unpublish an article and record an `article.unpublished` OutboxEvent.
+    Physical FeedEntry cleanup runs asynchronously via Celery.
     """
     with transaction.atomic():
         locked_article = Article.objects.select_for_update().get(pk=article.pk)
         locked_article.status = Article.Status.DRAFT
         locked_article.published_at = None
         locked_article.save(update_fields=["status", "published_at", "updated_at"])
-        FeedEntry.objects.filter(article_id=locked_article.id).delete()
-        follower_ids = get_author_follower_ids(locked_article.author_id)
 
-    return locked_article, follower_ids
+        OutboxEvent.objects.create(
+            event_type=OutboxEvent.EventType.ARTICLE_UNPUBLISHED,
+            aggregate_type="article",
+            aggregate_id=str(locked_article.id),
+            payload={
+                "article_id": locked_article.id,
+                "author_id": locked_article.author_id,
+                "publication_version": locked_article.publication_version,
+            },
+        )
+
+    return locked_article
 
 
-def backfill_feed_entries_for_follow(follower_id: int, author_id: int) -> int:
+def record_article_deleted_outbox(
+    *,
+    article_id: int,
+    author_id: int,
+    publication_version: int,
+) -> OutboxEvent:
+    return OutboxEvent.objects.create(
+        event_type=OutboxEvent.EventType.ARTICLE_DELETED,
+        aggregate_type="article",
+        aggregate_id=str(article_id),
+        payload={
+            "article_id": article_id,
+            "author_id": author_id,
+            "publication_version": publication_version,
+        },
+    )
+
+
+def record_user_followed_outbox(*, follower_id: int, following_id: int) -> OutboxEvent:
+    return OutboxEvent.objects.create(
+        event_type=OutboxEvent.EventType.USER_FOLLOWED,
+        aggregate_type="follow",
+        aggregate_id=f"{follower_id}:{following_id}",
+        payload={
+            "follower_id": follower_id,
+            "following_id": following_id,
+        },
+    )
+
+
+def record_user_unfollowed_outbox(*, follower_id: int, following_id: int) -> OutboxEvent:
+    return OutboxEvent.objects.create(
+        event_type=OutboxEvent.EventType.USER_UNFOLLOWED,
+        aggregate_type="follow",
+        aggregate_id=f"{follower_id}:{following_id}",
+        payload={
+            "follower_id": follower_id,
+            "following_id": following_id,
+        },
+    )
+
+
+# --- Worker Execution Helpers (Invoked by Idempotent Celery Consumers) ---
+
+
+def execute_fanout_for_article(
+    *,
+    article_id: int,
+    publication_version: int,
+    batch_size: int = FEED_BATCH_SIZE,
+) -> tuple[bool, int | None]:
     """
-    Generate historical FeedEntry records for currently published FANOUT articles
-    authored by `author_id` when `follower_id` follows them.
+    Validate current article state & version, then materialize FeedEntry rows
+    in bounded batches if the article is still published at `publication_version`
+    and uses `fanout` distribution.
+
+    Returns (applied, author_id).
     """
-    if follower_id == author_id:
-        return 0
+    article = (
+        Article.objects.filter(pk=article_id)
+        .only(
+            "id",
+            "author_id",
+            "status",
+            "publication_version",
+            "feed_distribution",
+            "published_at",
+        )
+        .first()
+    )
+    if article is None:
+        return False, None
+
+    if (
+        article.status != Article.Status.PUBLISHED
+        or article.publication_version != publication_version
+        or article.feed_distribution != Article.FeedDistribution.FANOUT
+        or article.published_at is None
+    ):
+        return False, article.author_id
+
+    batch: list[FeedEntry] = []
+    for follower_id in iter_author_follower_ids(article.author_id, batch_size=batch_size):
+        batch.append(
+            FeedEntry(
+                user_id=follower_id,
+                article_id=article.id,
+                published_at=article.published_at,
+            )
+        )
+        if len(batch) >= batch_size:
+            FeedEntry.objects.bulk_create(
+                batch,
+                batch_size=batch_size,
+                ignore_conflicts=True,
+            )
+            batch.clear()
+
+    if batch:
+        FeedEntry.objects.bulk_create(
+            batch,
+            batch_size=batch_size,
+            ignore_conflicts=True,
+        )
+
+    return True, article.author_id
+
+
+def execute_cleanup_for_article(
+    *,
+    article_id: int,
+    publication_version: int,
+) -> bool:
+    """
+    Safely remove FeedEntry rows for an unpublished or deleted article without
+    affecting a newer valid publication version.
+    """
+    article = (
+        Article.objects.filter(pk=article_id)
+        .only("id", "status", "publication_version")
+        .first()
+    )
+    if article is not None:
+        if (
+            article.status == Article.Status.PUBLISHED
+            and article.publication_version > publication_version
+        ):
+            # Stale unpublish event arriving after a newer republish
+            return False
+
+    FeedEntry.objects.filter(article_id=article_id).delete()
+    return True
+
+
+def execute_backfill_for_follow(
+    *,
+    follower_id: int,
+    following_id: int,
+    batch_size: int = FEED_BATCH_SIZE,
+) -> bool:
+    """
+    Backfill historical FeedEntry rows for published FANOUT articles authored by
+    `following_id` if the Follow relationship still exists.
+    """
+    if follower_id == following_id:
+        return False
+
+    still_following = Follow.objects.filter(
+        follower_id=follower_id,
+        following_id=following_id,
+    ).exists()
+    if not still_following:
+        return False
 
     fanout_articles = (
         Article.objects.filter(
-            author_id=author_id,
+            author_id=following_id,
             status=Article.Status.PUBLISHED,
             feed_distribution=Article.FeedDistribution.FANOUT,
             published_at__isnull=False,
         )
         .only("id", "published_at")
         .order_by("-published_at", "-id")
-        .iterator(chunk_size=FEED_BATCH_SIZE)
+        .iterator(chunk_size=batch_size)
     )
 
-    inserted = 0
     batch: list[FeedEntry] = []
     for art in fanout_articles:
         batch.append(
@@ -139,35 +295,48 @@ def backfill_feed_entries_for_follow(follower_id: int, author_id: int) -> int:
                 published_at=art.published_at,
             )
         )
-        if len(batch) >= FEED_BATCH_SIZE:
-            created = FeedEntry.objects.bulk_create(
+        if len(batch) >= batch_size:
+            FeedEntry.objects.bulk_create(
                 batch,
-                batch_size=FEED_BATCH_SIZE,
+                batch_size=batch_size,
                 ignore_conflicts=True,
             )
-            inserted += len(created)
             batch.clear()
 
     if batch:
-        created = FeedEntry.objects.bulk_create(
+        FeedEntry.objects.bulk_create(
             batch,
-            batch_size=FEED_BATCH_SIZE,
+            batch_size=batch_size,
             ignore_conflicts=True,
         )
-        inserted += len(created)
 
-    return inserted
+    return True
 
 
-def remove_feed_entries_for_unfollow(follower_id: int, author_id: int) -> int:
+def execute_remove_author_from_user_feed(
+    *,
+    follower_id: int,
+    following_id: int,
+) -> int:
     """
-    Remove all FeedEntry records in `follower_id`'s feed authored by `author_id`.
+    Remove FeedEntry rows in `follower_id`'s feed authored by `following_id`,
+    unless the user has since re-followed that author.
     """
+    re_followed = Follow.objects.filter(
+        follower_id=follower_id,
+        following_id=following_id,
+    ).exists()
+    if re_followed:
+        return 0
+
     deleted_count, _ = FeedEntry.objects.filter(
         user_id=follower_id,
-        article__author_id=author_id,
+        article__author_id=following_id,
     ).delete()
     return deleted_count
+
+
+# --- Cursor Encoding & Hybrid Feed Merge ---
 
 
 def encode_merged_cursor(published_at: datetime, article_id: int) -> str:
@@ -237,7 +406,9 @@ def fetch_merged_following_page(
 ) -> dict[str, Any]:
     """
     Merge bounded slices from:
-      Source A: Materialized FeedEntry rows for `user_id`
+      Source A: Materialized FeedEntry rows for `user_id` (restricted to currently
+                followed authors & published articles so pending unfollow/unpublish
+                cleanups never leak stale entries)
       Source B: Published HYBRID articles from authors followed by `user_id`
 
     Sorted newest-first by (-published_at, -article_id), deduplicated, and
@@ -250,11 +421,13 @@ def fetch_merged_following_page(
         cursor_pos = decode_merged_cursor(str(cursor_param).strip())
 
     fetch_limit = page_size + 1
+    followed_author_ids = Follow.objects.filter(follower_id=user_id).values("following_id")
 
-    # Source A: Generated FeedEntry rows for authenticated user
+    # Source A: Materialized FeedEntry rows guarded by current Follow & PUBLISHED status
     entry_qs = FeedEntry.objects.filter(
         user_id=user_id,
         article__status=Article.Status.PUBLISHED,
+        article__author_id__in=followed_author_ids,
     )
     if cursor_pos is not None:
         c_pub, c_id = cursor_pos
@@ -269,7 +442,6 @@ def fetch_merged_following_page(
     )
 
     # Source B: Hybrid articles from followed authors
-    followed_author_ids = Follow.objects.filter(follower_id=user_id).values("following_id")
     hybrid_qs = Article.objects.filter(
         author_id__in=followed_author_ids,
         status=Article.Status.PUBLISHED,
@@ -288,7 +460,6 @@ def fetch_merged_following_page(
         )[:fetch_limit]
     )
 
-    # Bounded two-pointer merge with deduplication
     merged: list[tuple[datetime, int]] = []
     seen_ids: set[int] = set()
     i, j = 0, 0

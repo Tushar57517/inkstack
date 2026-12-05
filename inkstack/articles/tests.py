@@ -121,9 +121,11 @@ class ArticleAndFeedTests(APITransactionTestCase):
         )
         UserProfile.objects.create(user=charlie)
 
-        # Bob follows Alice, does not follow Charlie
+        from io import StringIO
+        from django.core.management import call_command
+        
         Follow.objects.create(follower=self.bob, following=self.alice)
-
+        
         a1 = Article.objects.create(author=self.alice, title="Alice Older", content="Body 1")
         a1.publish()
         a2 = Article.objects.create(author=self.alice, title="Alice Newer", content="Body 2")
@@ -131,6 +133,8 @@ class ArticleAndFeedTests(APITransactionTestCase):
         c1 = Article.objects.create(author=charlie, title="Charlie Post", content="Body 3")
         c1.publish()
         Article.objects.create(author=self.alice, title="Alice Draft", content="Draft body")
+
+        call_command("backfill_feeds", stdout=StringIO())
 
         # Global feed uses cursor pagination (no 'count' key; has 'next', 'previous', 'results')
         global_res = self.client.get(f"{self.global_feed_url}?page_size=2")

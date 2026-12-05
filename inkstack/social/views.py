@@ -10,16 +10,17 @@ from rest_framework.views import APIView
 
 from articles.models import Article
 from articles.serializers import ArticleListSerializer
-from articles.services.feed_service import (
-    backfill_feed_entries_for_follow,
-    remove_feed_entries_for_unfollow,
-)
 from articles.views import get_annotated_articles_queryset
 from inkstack.cache import invalidate_clap_caches, invalidate_follow_caches
 from inkstack.pagination import StandardResultsSetPagination
 
 from .models import Bookmark, Clap, Follow
 from .serializers import ClapWriteSerializer, FollowSerializer
+
+from articles.services.feed_service import (
+    record_user_followed_outbox,
+    record_user_unfollowed_outbox,
+)
 
 User = get_user_model()
 
@@ -41,9 +42,9 @@ class FollowToggleAPIView(APIView):
                 following=target_user,
             )
             if created:
-                backfill_feed_entries_for_follow(
+                record_user_followed_outbox(
                     follower_id=request.user.id,
-                    author_id=target_user.id,
+                    following_id=target_user.id,
                 )
                 follower_id = request.user.id
                 follower_username = request.user.username
@@ -69,9 +70,9 @@ class FollowToggleAPIView(APIView):
                 following=target_user,
             )
             follow_obj.delete()
-            remove_feed_entries_for_unfollow(
+            record_user_unfollowed_outbox(
                 follower_id=request.user.id,
-                author_id=target_user.id,
+                following_id=target_user.id,
             )
             follower_id = request.user.id
             follower_username = request.user.username

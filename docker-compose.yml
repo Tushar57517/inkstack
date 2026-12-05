@@ -1,37 +1,38 @@
 services:
   db:
     image: postgres:16-alpine
-    container_name: inkstack_db
     environment:
-      POSTGRES_DB: inkstack_dev
-      POSTGRES_USER: inkstack_user
-      POSTGRES_PASSWORD: inkstack_dev_password_123
-    ports:
-      - "5432:5432"
+      POSTGRES_DB: inkstack
+      POSTGRES_USER: inkstack
+      POSTGRES_PASSWORD: inkstack_password
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U inkstack_user -d inkstack_dev"]
+      test: ["CMD-SHELL", "pg_isready -U inkstack -d inkstack"]
       interval: 5s
       timeout: 5s
-      retries: 10
+      retries: 5
 
   redis:
     image: redis:7-alpine
-    container_name: inkstack_redis
-    restart: unless-stopped
+    command: >
+      redis-server
+      --appendonly yes
+      --appendfsync everysec
+      --maxmemory-policy noeviction
+    volumes:
+      - redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
-      retries: 10
+      retries: 5
 
   web:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: inkstack_web
-    command: uv run --no-sync gunicorn inkstack.wsgi:application --bind 0.0.0.0:8000 --workers 2 --reload
+    build: .
+    command: >
+      sh -c "uv run --no-sync python manage.py migrate --noinput &&
+             uv run --no-sync gunicorn inkstack.wsgi:application --bind 0.0.0.0:8000 --workers 3 --reload"
     volumes:
       - ./inkstack:/app/inkstack
     ports:
@@ -42,5 +43,21 @@ services:
       redis:
         condition: service_healthy
 
+  worker:
+    build: .
+    command: >
+      uv run --no-sync celery -A inkstack worker
+      --loglevel=info
+      --concurrency=2
+      -Q default,feeds,dead_letter
+    volumes:
+      - ./inkstack:/app/inkstack
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
 volumes:
   postgres_data:
+  redis_data:

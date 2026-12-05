@@ -145,6 +145,10 @@ class Phase3RedisCacheTests(APITransactionTestCase):
         self.assertEqual(comm2.data, comm1.data)
 
     def test_personalized_following_feed_isolation_and_invalidation(self):
+        from io import StringIO
+        from django.core.management import call_command
+        from django.test import override_settings
+
         article_charlie = Article.objects.create(
             author=self.charlie,
             title="Charlie Systems Post",
@@ -153,6 +157,7 @@ class Phase3RedisCacheTests(APITransactionTestCase):
         article_charlie.publish()
 
         Follow.objects.create(follower=self.bob, following=self.alice)
+        call_command("backfill_feeds", stdout=StringIO())
         following_url = reverse("following-feed")
 
         self.assertEqual(
@@ -181,6 +186,9 @@ class Phase3RedisCacheTests(APITransactionTestCase):
             reverse("user-follow", kwargs={"username": "charlie"})
         )
         self.assertEqual(follow_res.status_code, status.HTTP_201_CREATED)
+
+        with override_settings(CELERY_TASK_ALWAYS_EAGER=True, CELERY_TASK_EAGER_PROPAGATES=True):
+            call_command("dispatch_outbox", stdout=StringIO())
 
         bob_res_after_follow = self.client.get(f"{following_url}?page_size=10")
         self.assertEqual(len(bob_res_after_follow.data["results"]), 2)
